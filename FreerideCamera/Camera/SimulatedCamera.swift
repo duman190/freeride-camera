@@ -7,7 +7,7 @@ import UIKit
 /// - `SIM_CAMERA_IMAGE`: path of a picture on the Mac
 /// - `SIM_ALTITUDE_M`: altitude in metres, which simulated locations lack
 /// - `SIM_ROTATION`: 0, 90, 180 or 270, to stand in for turning the phone
-final class SimulatedCamera: CameraSource {
+final class SimulatedCamera: CameraSource, @unchecked Sendable {
     static var altitude: Double? { environment["SIM_ALTITUDE_M"].flatMap(Double.init) }
     private static var environment: [String: String] { ProcessInfo.processInfo.environment }
 
@@ -16,8 +16,9 @@ final class SimulatedCamera: CameraSource {
     var onVideo: ((CVPixelBuffer, CMTime) -> Void)?
     var onAudio: ((CMSampleBuffer) -> Void)?
     var onState: ((CameraState) -> Void)?
+    var onZoom: ((CGFloat) -> Void)?
     var onInterruption: (() -> Void)?
-    let audioSettings: [String: Any]? = nil
+    let recordingSettings = RecordingSettings(video: nil, audio: nil)
 
     private let context = CIContext()
     private let picture: CIImage
@@ -61,19 +62,24 @@ final class SimulatedCamera: CameraSource {
 
     func flip() { change { $0.isFront.toggle() } }
     func setQuality(_ quality: VideoQuality) { change { $0.quality = quality } }
-    func setZoom(_ factor: CGFloat, animated: Bool) { change { $0.zoom = max(1, min(factor, $0.maxZoom)) } }
+    func setZoom(_ factor: CGFloat, animated: Bool) {
+        mediaQueue.async {
+            self.state.zoom = max(1, min(factor, self.state.maxZoom))
+            self.redraw(zoomOnly: true)
+        }
+    }
     func focus(at point: CGPoint) {}
     func setOrientationLocked(_ locked: Bool) {}
 
     private func change(_ body: @escaping (inout CameraState) -> Void) {
         mediaQueue.async {
             body(&self.state)
-            self.redraw()
+            self.redraw(zoomOnly: false)
         }
     }
 
     /// Renders the picture, cropped for the zoom, as the frame and the preview.
-    private func redraw() {
+    private func redraw(zoomOnly: Bool = false) {
         let landscape = state.screenRotation % 180 != 0
         let width = landscape ? state.quality.longSide : state.quality.shortSide
         let height = landscape ? state.quality.shortSide : state.quality.longSide
@@ -96,7 +102,11 @@ final class SimulatedCamera: CameraSource {
         let state = state
         DispatchQueue.main.async {
             self.previewLayer.contents = still
-            self.onState?(state)
+            if zoomOnly {
+                self.onZoom?(state.zoom)
+            } else {
+                self.onState?(state)
+            }
         }
     }
 }

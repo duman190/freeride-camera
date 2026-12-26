@@ -8,6 +8,9 @@ struct VideoQuality: Hashable, Codable {
 
     var longSide: Int { resolution == .hd ? 1920 : 3840 }
     var shortSide: Int { resolution == .hd ? 1080 : 2160 }
+    /// An iPhone 15 Pro encodes about one 4K 60 video in total. Two at 4K 30 already sit at that limit and
+    /// lose frames now and then, so in 4K only the clean video is written live.
+    var canRecordTwice: Bool { resolution == .hd }
 }
 
 /// What the UI needs to know about the active camera.
@@ -25,8 +28,14 @@ struct CameraState: Equatable {
     var problem: Problem?
 }
 
+/// Recommended encoding dictionaries queried directly from the capture pipeline so recordings match the iPhone Camera app.
+struct RecordingSettings: @unchecked Sendable {
+    let video: [String: Any]?
+    let audio: [String: Any]?
+}
+
 /// A camera that delivers upright frames. The device camera and its simulator stand-in both conform.
-protocol CameraSource: AnyObject {
+protocol CameraSource: AnyObject, Sendable {
     var previewLayer: CALayer { get }
     /// Audio and video arrive here, in order.
     var mediaQueue: DispatchQueue { get }
@@ -35,8 +44,11 @@ protocol CameraSource: AnyObject {
     var onAudio: ((CMSampleBuffer) -> Void)? { get set }
     /// Called on the main queue.
     var onState: ((CameraState) -> Void)? { get set }
+    /// High-frequency zoom updates delivered separately so zooming doesn't rebuild the whole screen.
+    var onZoom: ((CGFloat) -> Void)? { get set }
     var onInterruption: (() -> Void)? { get set }
-    var audioSettings: [String: Any]? { get }
+    /// Safe to read from any queue (e.g. `mediaQueue` when preparing a recording).
+    var recordingSettings: RecordingSettings { get }
 
     func start()
     func stop()

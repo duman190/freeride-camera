@@ -30,7 +30,7 @@ extension HUDData.Map: Codable {
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         let name = try c.decode(String.self, forKey: .resort)
-        guard let resort = ResortCatalog.bundled.resorts.first(where: { $0.name == name }) else {
+        guard let resort = ResortCatalog.bundled.resort(named: name) else {
             throw DecodingError.dataCorruptedError(forKey: .resort, in: c, debugDescription: "Unknown resort \(name)")
         }
         self.init(resort: resort,

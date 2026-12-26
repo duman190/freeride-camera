@@ -11,7 +11,7 @@ An iPhone camera that draws your ride onto the video: speed, altitude, resort, w
 
 - **Lenses:** a button for every optical zoom your iPhone has (0.5x, 1x, 2x, 5x on a 15 Pro Max), pinch for anything between, front or rear camera.
 - **Video:** HD or 4K at 30 or 60 fps, portrait or landscape. Music keeps playing. The volume buttons and Camera Control also start and stop recording.
-- **Hide the overlay later:** the version with the overlay goes to Photos. A clean copy stays in the app: tap the thumbnail, open a ride, switch **Overlay** off, or **Save without overlay**. Clean copies take as much space as the video, so delete rides you are done with.
+- **Hide the overlay later:** the version with the overlay goes to Photos. A clean copy stays in the app: tap the thumbnail, open a ride, switch **Overlay** off, or **Save without overlay**. In 4K the phone can only write one video at a time, so the overlay is added right after recording: keep the app open until it finishes. Clean copies take as much space as the video, so delete rides you are done with.
 
 ## Install on your iPhone
 

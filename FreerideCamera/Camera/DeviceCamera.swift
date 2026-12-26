@@ -7,26 +7,43 @@ final class DeviceCamera: NSObject, CameraSource, @unchecked Sendable {
     var onVideo: ((CVPixelBuffer, CMTime) -> Void)?
     var onAudio: ((CMSampleBuffer) -> Void)?
     var onState: ((CameraState) -> Void)?
+    var onZoom: ((CGFloat) -> Void)?
     var onInterruption: (() -> Void)?
     var previewLayer: CALayer { preview }
-    var audioSettings: [String: Any]? {
-        audioOutput.connection(with: .audio) == nil ? nil
-            : audioOutput.recommendedAudioSettingsForAssetWriter(writingTo: .mov)
+
+    var recordingSettings: RecordingSettings {
+        cachedRecordingSettings.withLock { $0 }
+    }
+
+    private struct DeviceCapabilities {
+        let formats: [VideoQuality: AVCaptureDevice.Format]
+        let supportedQualities: [VideoQuality]
+        let displayMultiplier: CGFloat
+        let zoomOptions: [ZoomOption]
+        let maxZoom: CGFloat
     }
 
     private let log = Logger(subsystem: "FreerideCamera", category: "camera")
-    private let sessionQueue = DispatchQueue(label: "camera.session", qos: .userInitiated)
+    private let sessionQueue = DispatchQueue(label: "camera.session", qos: .userInteractive)
     private let session = AVCaptureSession()
     private let preview: AVCaptureVideoPreviewLayer
     private let videoOutput = AVCaptureVideoDataOutput()
     private let audioOutput = AVCaptureAudioDataOutput()
     private var videoInput: AVCaptureDeviceInput?
+    private var cachedInputs: [Bool: AVCaptureDeviceInput] = [:]
+    private var cachedCapabilities: [String: DeviceCapabilities] = [:]
     private var configured = false
     private var wantsRunning = false
     private var orientationLocked = false
     private var state: CameraState
+    private var lastPublishedState: CameraState?
     private var rotation: AVCaptureDevice.RotationCoordinator?
     private var observations: [NSKeyValueObservation] = []
+
+    /// Coalesces rapid pinch zoom gestures so `sessionQueue` never builds a backlog.
+    private let zoomLock = OSAllocatedUnfairLock(initialState: (pending: CGFloat?.none, scheduled: false))
+    private let publishedZoomLock = OSAllocatedUnfairLock(initialState: CGFloat(0))
+    private let cachedRecordingSettings = OSAllocatedUnfairLock(initialState: RecordingSettings(video: nil, audio: nil))
 
     init(quality: VideoQuality) {
         preview = AVCaptureVideoPreviewLayer(session: session)
@@ -42,6 +59,18 @@ final class DeviceCamera: NSObject, CameraSource, @unchecked Sendable {
     // MARK: Lifecycle
 
     func start() {
+        let videoStatus = AVCaptureDevice.authorizationStatus(for: .video)
+        let audioStatus = AVCaptureDevice.authorizationStatus(for: .audio)
+        // Fast path: skip async permission hops when already granted/determined so preview opens immediately.
+        if videoStatus == .authorized && audioStatus != .notDetermined {
+            let hasMic = audioStatus == .authorized
+            sessionQueue.async {
+                self.wantsRunning = true
+                if !self.configured { self.configure(withAudio: hasMic) }
+                if self.configured, !self.session.isRunning { self.session.startRunning() }
+            }
+            return
+        }
         Task {
             guard await AVCaptureDevice.requestAccess(for: .video) else {
                 sessionQueue.async { self.report(.cameraDenied) }
@@ -65,14 +94,18 @@ final class DeviceCamera: NSObject, CameraSource, @unchecked Sendable {
 
     private func configure(withAudio: Bool) {
         session.beginConfiguration()
-        defer { session.commitConfiguration() }
+        // Input priority lets activeFormat and frame duration updates happen directly without preset overrides.
+        session.sessionPreset = .inputPriority
         session.automaticallyConfiguresCaptureDeviceForWideColor = false
 
         videoOutput.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String:
                                         kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange]
         videoOutput.alwaysDiscardsLateVideoFrames = true
         videoOutput.setSampleBufferDelegate(self, queue: mediaQueue)
-        guard session.canAddOutput(videoOutput) else { return report(.unavailable("This camera can't record video.")) }
+        guard session.canAddOutput(videoOutput) else {
+            session.commitConfiguration()
+            return report(.unavailable("This camera can't record video."))
+        }
         session.addOutput(videoOutput)
 
         if withAudio, let microphone = AVCaptureDevice.default(for: .audio),
@@ -88,6 +121,9 @@ final class DeviceCamera: NSObject, CameraSource, @unchecked Sendable {
             if session.canAddOutput(audioOutput) { session.addOutput(audioOutput) }
         }
         configured = useCamera(front: false)
+        session.commitConfiguration()
+        // Query recommendedVideoSettings after commitConfiguration so the active format & connections are live.
+        if configured { refreshRecordingSettings() }
     }
 
     // MARK: Camera selection
@@ -95,19 +131,41 @@ final class DeviceCamera: NSObject, CameraSource, @unchecked Sendable {
     func flip() {
         sessionQueue.async {
             self.session.beginConfiguration()
-            _ = self.useCamera(front: !self.state.isFront)
+            let ok = self.useCamera(front: !self.state.isFront)
             self.session.commitConfiguration()
+            if ok { self.refreshRecordingSettings() }
         }
     }
 
     func setQuality(_ quality: VideoQuality) {
         sessionQueue.async {
             guard let device = self.videoInput?.device else { return }
+            let caps = self.capabilities(for: device)
+            guard let targetFormat = caps.formats[quality] else { return }
+            let connection = self.videoOutput.connection(with: .video)
+            let desiredStab = self.preferredStabilization(for: quality, format: targetFormat)
+            let currentStab = connection?.preferredVideoStabilizationMode
+
+            // Fast path: changing 30 <-> 60 fps on the same activeFormat avoids a 600ms session reconfiguration.
+            if device.activeFormat == targetFormat && (connection?.isVideoStabilizationSupported != true || currentStab == desiredStab) {
+                if (try? device.lockForConfiguration()) != nil {
+                    let duration = CMTime(value: 1, timescale: CMTimeScale(quality.fps))
+                    device.activeVideoMinFrameDuration = duration
+                    device.activeVideoMaxFrameDuration = duration
+                    device.unlockForConfiguration()
+                }
+                self.state.quality = quality
+                self.refreshRecordingSettings()
+                self.publish()
+                return
+            }
+
             let zoom = device.videoZoomFactor
             self.session.beginConfiguration()
-            self.apply(quality, to: device)
+            self.apply(quality, format: targetFormat, to: device)
             self.session.commitConfiguration()
             self.zoom(device, to: zoom, animated: false)
+            self.refreshRecordingSettings()
             self.publish()
         }
     }
@@ -120,12 +178,66 @@ final class DeviceCamera: NSObject, CameraSource, @unchecked Sendable {
         return types.lazy.compactMap { AVCaptureDevice.default($0, for: .video, position: front ? .front : .back) }.first
     }
 
+    private func input(for front: Bool) -> AVCaptureDeviceInput? {
+        if let cached = cachedInputs[front] { return cached }
+        guard let device = Self.bestDevice(front: front), let created = try? AVCaptureDeviceInput(device: device) else { return nil }
+        cachedInputs[front] = created
+        return created
+    }
+
+    private func capabilities(for device: AVCaptureDevice) -> DeviceCapabilities {
+        if let cached = cachedCapabilities[device.uniqueID] { return cached }
+        var formats: [VideoQuality: AVCaptureDevice.Format] = [:]
+        var supported: [VideoQuality] = []
+        for resolution in [VideoQuality.Resolution.hd, .uhd] {
+            let f30 = Self.bestFormat(for: VideoQuality(resolution: resolution, fps: 30), on: device)
+            let f60 = Self.bestFormat(for: VideoQuality(resolution: resolution, fps: 60), on: device)
+            // Share the 60 fps format for 30 fps when it has identical sensor/HDR/binning/stabilization quality,
+            // enabling ~7ms 30 <-> 60 switches without tearing down the capture graph.
+            let chosen30: AVCaptureDevice.Format? = {
+                guard let f30 else { return nil }
+                if let f60, Self.canShareFor30FPS(format60: f60, format30: f30) { return f60 }
+                return f30
+            }()
+            if let chosen30 {
+                let q = VideoQuality(resolution: resolution, fps: 30)
+                formats[q] = chosen30
+                supported.append(q)
+            }
+            if let f60 {
+                let q = VideoQuality(resolution: resolution, fps: 60)
+                formats[q] = f60
+                supported.append(q)
+            }
+        }
+        let multiplier = device.displayVideoZoomFactorMultiplier
+        let zoomOptions = ZoomOption.options(
+            switchOvers: device.virtualDeviceSwitchOverVideoZoomFactors.map { CGFloat(truncating: $0) },
+            sensorCrops: Self.sensorCrops(of: device),
+            multiplier: multiplier, maxFactor: device.maxAvailableVideoZoomFactor)
+        let maxZoom = min(device.maxAvailableVideoZoomFactor, (zoomOptions.last?.factor ?? 1) * 3)
+        let caps = DeviceCapabilities(formats: formats, supportedQualities: supported,
+                                      displayMultiplier: multiplier, zoomOptions: zoomOptions, maxZoom: maxZoom)
+        cachedCapabilities[device.uniqueID] = caps
+        return caps
+    }
+
+    private static func canShareFor30FPS(format60: AVCaptureDevice.Format, format30: AVCaptureDevice.Format) -> Bool {
+        format60.videoSupportedFrameRateRanges.contains { $0.minFrameRate <= 30 && $0.maxFrameRate >= 60 }
+            && format60.isVideoBinned == format30.isVideoBinned
+            && format60.isVideoHDRSupported == format30.isVideoHDRSupported
+            && format60.isVideoStabilizationModeSupported(.cinematic) == format30.isVideoStabilizationModeSupported(.cinematic)
+            && abs(format60.videoFieldOfView - format30.videoFieldOfView) < 0.5
+            && format60.secondaryNativeResolutionZoomFactors == format30.secondaryNativeResolutionZoomFactors
+    }
+
     /// Call inside a session configuration.
     private func useCamera(front: Bool) -> Bool {
-        guard let device = Self.bestDevice(front: front), let input = try? AVCaptureDeviceInput(device: device) else {
+        guard let input = input(for: front) else {
             report(.unavailable("No camera is available."))
             return false
         }
+        let device = input.device
         let previous = videoInput
         if let previous { session.removeInput(previous) }
         guard session.canAddInput(input) else {
@@ -138,23 +250,19 @@ final class DeviceCamera: NSObject, CameraSource, @unchecked Sendable {
         state.isFront = front
         state.problem = nil
 
-        let supported = [VideoQuality.Resolution.hd, .uhd].flatMap { resolution in
-            [30, 60].map { VideoQuality(resolution: resolution, fps: $0) }
-        }.filter { Self.format(for: $0, on: device) != nil }
-        state.supportedQualities = supported
-        let quality = supported.contains(state.quality) ? state.quality
-            : supported.last { $0.resolution == state.quality.resolution } ?? supported.last ?? state.quality
-        apply(quality, to: device)
+        let caps = capabilities(for: device)
+        state.supportedQualities = caps.supportedQualities
+        let quality = caps.supportedQualities.contains(state.quality) ? state.quality
+            : caps.supportedQualities.last { $0.resolution == state.quality.resolution } ?? caps.supportedQualities.last ?? state.quality
+        if let format = caps.formats[quality] {
+            apply(quality, format: format, to: device)
+        }
 
-        let multiplier = device.displayVideoZoomFactorMultiplier
-        state.displayMultiplier = multiplier
-        state.zoomOptions = ZoomOption.options(
-            switchOvers: device.virtualDeviceSwitchOverVideoZoomFactors.map { CGFloat(truncating: $0) },
-            sensorCrops: Self.sensorCrops(of: device),
-            multiplier: multiplier, maxFactor: device.maxAvailableVideoZoomFactor)
-        state.maxZoom = min(device.maxAvailableVideoZoomFactor, (state.zoomOptions.last?.factor ?? 1) * 3)
+        state.displayMultiplier = caps.displayMultiplier
+        state.zoomOptions = caps.zoomOptions
+        state.maxZoom = caps.maxZoom
         // Open on the main lens, not on the ultra-wide.
-        zoom(device, to: 1 / multiplier, animated: false)
+        zoom(device, to: 1 / caps.displayMultiplier, animated: false)
 
         observe(device)
         log.info("Using \(device.localizedName), zooms \(self.state.zoomOptions.map { ZoomOption.text($0.display) })")
@@ -165,37 +273,53 @@ final class DeviceCamera: NSObject, CameraSource, @unchecked Sendable {
     /// 48-megapixel sensors can read their centre at full resolution: 2x on the main lens, 8x on a 4x telephoto.
     private static func sensorCrops(of device: AVCaptureDevice) -> [CGFloat] {
         func crops(_ device: AVCaptureDevice) -> [CGFloat] {
-            Array(Set(device.formats.flatMap(\.secondaryNativeResolutionZoomFactors)))
+            var seen = Set<CGFloat>()
+            for format in device.formats {
+                for factor in format.secondaryNativeResolutionZoomFactors { seen.insert(factor) }
+            }
+            return Array(seen)
         }
         guard device.isVirtualDevice else { return crops(device) }
         let bases = [1] + device.virtualDeviceSwitchOverVideoZoomFactors.map { CGFloat(truncating: $0) }
         return zip(device.constituentDevices, bases).flatMap { lens, base in crops(lens).map { $0 * base } }
     }
 
-    private static func format(for quality: VideoQuality, on device: AVCaptureDevice) -> AVCaptureDevice.Format? {
-        device.formats.filter { format in
+    private static func bestFormat(for quality: VideoQuality, on device: AVCaptureDevice) -> AVCaptureDevice.Format? {
+        var best: AVCaptureDevice.Format?
+        var bestRank: (Double, Int) = (.infinity, Int.max)
+        for format in device.formats {
             let description = format.formatDescription
             let size = CMVideoFormatDescriptionGetDimensions(description)
+            guard size.width == quality.longSide, size.height == quality.shortSide else { continue }
             let pixels = CMFormatDescriptionGetMediaSubType(description)
-            return size.width == quality.longSide && size.height == quality.shortSide
-                && (pixels == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
-                    || pixels == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange)
-                && format.videoSupportedFrameRateRanges.contains { $0.maxFrameRate >= Double(quality.fps) }
-        }
-        // Slow-motion formats trade away image quality, so take the one with the least headroom.
-        .min { a, b in
-            func rank(_ f: AVCaptureDevice.Format) -> (Double, Int) {
-                (f.videoSupportedFrameRateRanges.map(\.maxFrameRate).max() ?? 0,
-                 f.isVideoStabilizationModeSupported(.cinematic) ? 0 : 1)
+            guard pixels == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+                || pixels == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange else { continue }
+            var maxFPS = 0.0
+            for range in format.videoSupportedFrameRateRanges where range.maxFrameRate > maxFPS {
+                maxFPS = range.maxFrameRate
             }
-            return rank(a) < rank(b)
+            guard maxFPS >= Double(quality.fps) else { continue }
+            // Slow-motion formats trade away image quality, so take the one with the least headroom.
+            let rank = (maxFPS, format.isVideoStabilizationModeSupported(.cinematic) ? 0 : 1)
+            if rank < bestRank {
+                bestRank = rank
+                best = format
+            }
         }
+        return best
     }
 
-    private func apply(_ quality: VideoQuality, to device: AVCaptureDevice) {
-        guard let format = Self.format(for: quality, on: device), (try? device.lockForConfiguration()) != nil else { return }
+    private func preferredStabilization(for quality: VideoQuality, format: AVCaptureDevice.Format) -> AVCaptureVideoStabilizationMode {
+        // Stabilizing the front camera at 4K 60 sometimes draws a strip of the picture twice at the edge.
+        let best: AVCaptureVideoStabilizationMode =
+            state.isFront && quality == VideoQuality(resolution: .uhd, fps: 60) ? .off : .cinematic
+        return best == .off || format.isVideoStabilizationModeSupported(best) ? best : .auto
+    }
+
+    private func apply(_ quality: VideoQuality, format: AVCaptureDevice.Format, to device: AVCaptureDevice) {
+        guard (try? device.lockForConfiguration()) != nil else { return }
         defer { device.unlockForConfiguration() }
-        device.activeFormat = format
+        if device.activeFormat != format { device.activeFormat = format }
         if format.supportedColorSpaces.contains(.sRGB) { device.activeColorSpace = .sRGB }
         let duration = CMTime(value: 1, timescale: CMTimeScale(quality.fps))
         device.activeVideoMinFrameDuration = duration
@@ -205,12 +329,12 @@ final class DeviceCamera: NSObject, CameraSource, @unchecked Sendable {
 
         if let connection = videoOutput.connection(with: .video) {
             if connection.isVideoStabilizationSupported {
-                connection.preferredVideoStabilizationMode =
-                    format.isVideoStabilizationModeSupported(.cinematic) ? .cinematic : .auto
+                connection.preferredVideoStabilizationMode = preferredStabilization(for: quality, format: format)
             }
             if connection.isVideoMirroringSupported {
                 connection.automaticallyAdjustsVideoMirroring = false
-                connection.isVideoMirrored = false
+                // Selfie videos are saved the way the preview shows them.
+                connection.isVideoMirrored = state.isFront
             }
         }
     }
@@ -219,10 +343,18 @@ final class DeviceCamera: NSObject, CameraSource, @unchecked Sendable {
 
     private func observe(_ device: AVCaptureDevice) {
         observations = [device.observe(\.videoZoomFactor, options: [.new]) { [weak self] device, _ in
-            self?.sessionQueue.async {
-                guard let self, self.videoInput?.device == device else { return }
-                self.state.zoom = device.videoZoomFactor
-                self.publish()
+            guard let self else { return }
+            let zoom = device.videoZoomFactor
+            let isSettled = !device.isRampingVideoZoom
+            let shouldNotify = self.publishedZoomLock.withLock { last in
+                if !isSettled && abs(zoom - last) < 0.005 { return false }
+                if isSettled && zoom == last { return false }
+                last = zoom
+                return true
+            }
+            guard shouldNotify else { return }
+            DispatchQueue.main.async { [weak self] in
+                self?.onZoom?(zoom)
             }
         }]
         // The coordinator reads the preview layer, so it is made on the main queue.
@@ -230,7 +362,10 @@ final class DeviceCamera: NSObject, CameraSource, @unchecked Sendable {
             let coordinator = AVCaptureDevice.RotationCoordinator(device: device, previewLayer: self.preview)
             let changed: () -> Void = { [weak self, weak coordinator] in
                 guard let self, let coordinator else { return }
-                self.preview.connection?.videoRotationAngle = coordinator.videoRotationAngleForHorizonLevelPreview
+                let previewAngle = coordinator.videoRotationAngleForHorizonLevelPreview
+                if self.preview.connection?.videoRotationAngle != previewAngle {
+                    self.preview.connection?.videoRotationAngle = previewAngle
+                }
                 self.sessionQueue.async { self.updateRotation() }
             }
             let tokens = [
@@ -251,10 +386,29 @@ final class DeviceCamera: NSObject, CameraSource, @unchecked Sendable {
         guard !orientationLocked, let rotation, let connection = videoOutput.connection(with: .video) else { return }
         let capture = rotation.videoRotationAngleForHorizonLevelCapture
         guard connection.isVideoRotationAngleSupported(capture) else { return }
-        if connection.videoRotationAngle != capture { connection.videoRotationAngle = capture }
-        state.screenRotation = Self.screenRotation(
+        var changedAngle = false
+        if connection.videoRotationAngle != capture {
+            connection.videoRotationAngle = capture
+            changedAngle = true
+        }
+        let newRotation = Self.screenRotation(
             capture: capture, preview: rotation.videoRotationAngleForHorizonLevelPreview, mirrored: state.isFront)
-        publish()
+        if changedAngle || state.screenRotation != newRotation {
+            refreshRecordingSettings()
+        }
+        if state.screenRotation != newRotation {
+            state.screenRotation = newRotation
+            publish()
+        }
+    }
+
+    /// Queries Apple's exact recommended HEVC & AAC settings on `sessionQueue` so recording start is instant & thread-safe.
+    private func refreshRecordingSettings() {
+        let video = videoOutput.connection(with: .video) == nil ? nil
+            : videoOutput.recommendedVideoSettings(forVideoCodecType: .hevc, assetWriterOutputFileType: .mov)
+        let audio = audioOutput.connection(with: .audio) == nil ? nil
+            : audioOutput.recommendedAudioSettingsForAssetWriter(writingTo: .mov)
+        cachedRecordingSettings.withLock { $0 = RecordingSettings(video: video, audio: audio) }
     }
 
     /// The front preview is mirrored, which reverses the turn.
@@ -273,9 +427,30 @@ final class DeviceCamera: NSObject, CameraSource, @unchecked Sendable {
     // MARK: Zoom and focus
 
     func setZoom(_ factor: CGFloat, animated: Bool) {
+        if animated {
+            zoomLock.withLock { $0.pending = nil }
+            sessionQueue.async {
+                guard let device = self.videoInput?.device else { return }
+                self.zoom(device, to: factor, animated: true)
+            }
+            return
+        }
+        // Coalesce continuous pinch zoom updates so only the latest target runs on `sessionQueue`.
+        let needsSchedule = zoomLock.withLock { state -> Bool in
+            state.pending = factor
+            if state.scheduled { return false }
+            state.scheduled = true
+            return true
+        }
+        guard needsSchedule else { return }
         sessionQueue.async {
-            guard let device = self.videoInput?.device else { return }
-            self.zoom(device, to: factor, animated: animated)
+            let target = self.zoomLock.withLock { state -> CGFloat? in
+                state.scheduled = false
+                defer { state.pending = nil }
+                return state.pending
+            }
+            guard let target, let device = self.videoInput?.device else { return }
+            self.zoom(device, to: target, animated: false)
         }
     }
 
@@ -284,12 +459,13 @@ final class DeviceCamera: NSObject, CameraSource, @unchecked Sendable {
         defer { device.unlockForConfiguration() }
         let target = max(device.minAvailableVideoZoomFactor, min(factor, max(state.maxZoom, 1)))
         if animated {
-            device.ramp(toVideoZoomFactor: target, withRate: 16)
+            device.ramp(toVideoZoomFactor: target, withRate: 24)
         } else {
             if device.isRampingVideoZoom { device.cancelVideoZoomRamp() }
             device.videoZoomFactor = target
         }
         state.zoom = device.videoZoomFactor
+        publishedZoomLock.withLock { $0 = state.zoom }
     }
 
     func focus(at point: CGPoint) {
@@ -336,8 +512,13 @@ final class DeviceCamera: NSObject, CameraSource, @unchecked Sendable {
     }
 
     private func publish() {
-        let state = state
-        DispatchQueue.main.async { self.onState?(state) }
+        if let device = videoInput?.device {
+            state.zoom = device.videoZoomFactor
+        }
+        let current = state
+        guard current != lastPublishedState else { return }
+        lastPublishedState = current
+        DispatchQueue.main.async { self.onState?(current) }
     }
 }
 

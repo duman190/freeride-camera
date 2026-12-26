@@ -2,7 +2,8 @@ import AVKit
 import SwiftUI
 
 struct ClipsView: View {
-    @State private var clips = Clip.all()
+    @State private var clips: [Clip] = []
+    @State private var loaded = false
     @State private var pendingDelete: Clip?
     @Environment(\.dismiss) private var dismiss
 
@@ -26,15 +27,21 @@ struct ClipsView: View {
                     .padding(8)
             }
             .overlay {
-                if clips.isEmpty { ContentUnavailableView("No rides yet", systemImage: "video", description: Text("Your recordings appear here.")) }
+                if loaded, clips.isEmpty {
+                    ContentUnavailableView("No rides yet", systemImage: "video", description: Text("Your recordings appear here."))
+                }
             }
             .navigationTitle("Rides")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } } }
             .navigationDestination(for: Clip.self) { clip in
-                ClipPlayer(clip: clip) { clips = Clip.all() }
+                ClipPlayer(clip: clip) { Task { clips = await Clip.loadAll() } }
             }
-            .deleteConfirmation($pendingDelete) { clips = Clip.all() }
+            .deleteConfirmation($pendingDelete) { Task { clips = await Clip.loadAll() } }
+            .task {
+                clips = await Clip.loadAll()
+                loaded = true
+            }
         }
     }
 }
@@ -43,13 +50,20 @@ private struct ClipThumbnail: View {
     let clip: Clip
     @State private var image: UIImage?
 
+    init(clip: Clip) {
+        self.clip = clip
+        _image = State(initialValue: clip.cachedThumbnail())
+    }
+
     var body: some View {
         Color.gray.opacity(0.2)
             .aspectRatio(3 / 4, contentMode: .fit)
             .overlay { if let image { Image(uiImage: image).resizable().scaledToFill() } }
             .clipped()
             .contentShape(.rect)
-            .task { image = await clip.thumbnail() }
+            .task(id: clip.id) {
+                if image == nil { image = await clip.thumbnail() }
+            }
     }
 }
 
@@ -114,18 +128,37 @@ private struct ClipPlayer: View {
     private func load() async {
         guard videoSize == nil else { return }
         let asset = AVURLAsset(url: clip.cleanVideo)
-        if let track = try? await asset.loadTracks(withMediaType: .video).first,
-           let size = try? await track.load(.naturalSize) {
-            engine.setSize(size)
+        let timelineURL = clip.timelineFile
+
+        // Load video track metadata and decode ride.json in parallel off the main thread.
+        async let loadedSize: CGSize? = {
+            guard let track = try? await asset.loadTracks(withMediaType: .video).first else { return nil }
+            return try? await track.load(.naturalSize)
+        }()
+        async let loadedTimeline: RideTimeline? = Task.detached(priority: .userInitiated) {
+            guard let data = try? Data(contentsOf: timelineURL),
+                  let saved = try? JSONDecoder().decode(RideTimeline.self, from: data),
+                  !saved.entries.isEmpty else { return nil }
+            return saved
+        }.value
+
+        if let size = await loadedSize {
+            // Render playback HUD at screen-matched resolution (~1080p short side) instead of 4K.
+            let short = min(size.width, size.height)
+            let scaleDown = short > 1080 ? 1080 / short : 1
+            engine.setSize(CGSize(width: (size.width * scaleDown).rounded(), height: (size.height * scaleDown).rounded()))
             videoSize = size
         }
-        if let data = try? Data(contentsOf: clip.timelineFile),
-           let saved = try? JSONDecoder().decode(RideTimeline.self, from: data), !saved.entries.isEmpty {
+        if let saved = await loadedTimeline {
             engine.update(saved.entries[0].data)
             timeline = saved
+            var lastShown = saved.entries[0].data
             observer = player.addPeriodicTimeObserver(
                 forInterval: CMTime(value: 1, timescale: 15), queue: .main) { [engine] time in
-                if let data = saved.data(at: time.seconds) { engine.update(data) }
+                if let data = saved.data(at: time.seconds), data != lastShown {
+                    lastShown = data
+                    engine.update(data)
+                }
             }
         }
         player.replaceCurrentItem(with: AVPlayerItem(asset: asset))
@@ -156,7 +189,7 @@ private extension View {
                 onDelete()
             }
         } message: { item in
-            Text(FileManager.default.fileExists(atPath: item.overlayVideo.path)
+            Text(item.isPending || FileManager.default.fileExists(atPath: item.overlayVideo.path)
                  ? "This video isn't in Photos. Deleting it can't be undone."
                  : "The clean copy and the ride data are removed for good. Videos already saved to Photos stay there.")
         }

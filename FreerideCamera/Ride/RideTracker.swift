@@ -1,22 +1,41 @@
 import CoreLocation
 import CoreMotion
 import Observation
+import os
 
 /// Turns GPS, motion and weather into the values shown on the HUD.
 @MainActor @Observable
 final class RideTracker: NSObject {
     private(set) var locationDenied = false
-    private(set) var lastLocation: CLLocation?
-    @ObservationIgnored var facingFront = false
+    @ObservationIgnored private(set) var lastLocation: CLLocation?
+    @ObservationIgnored var facingFront: Bool {
+        get { motionState.withLock { $0.facingFront } }
+        set { motionState.withLock { $0.facingFront = newValue } }
+    }
+
+    private struct MotionState {
+        var facingFront = false
+        var smoothedHeading: Double?
+        var lastDegrees: Int?
+    }
 
     @ObservationIgnored private let hud: HUDEngine
     @ObservationIgnored private let manager = CLLocationManager()
     @ObservationIgnored private let motion = CMMotionManager()
-    @ObservationIgnored private let catalog = ResortCatalog.bundled
+    @ObservationIgnored private let motionQueue: OperationQueue = {
+        let q = OperationQueue()
+        q.name = "ride.motion"
+        q.maxConcurrentOperationCount = 1
+        q.qualityOfService = .userInteractive
+        return q
+    }()
+    @ObservationIgnored private let motionState = OSAllocatedUnfairLock(initialState: MotionState())
+    @ObservationIgnored private var catalog: ResortCatalog?
+    @ObservationIgnored private var catalogTask: Task<Void, Never>?
     @ObservationIgnored private var data = HUDData()
+    @ObservationIgnored private var lastPublished: HUDData?
     @ObservationIgnored private var resort: Resort?
-    @ObservationIgnored private var altitude: Double?
-    @ObservationIgnored private var motionHeading: Double?
+    @ObservationIgnored private var altitude = AltitudeFilter()
     @ObservationIgnored private var weatherDue = Date.distantPast
     @ObservationIgnored private var weatherTask: Task<Void, Never>?
     @ObservationIgnored private var staleTimer: Timer?
@@ -28,6 +47,17 @@ final class RideTracker: NSObject {
         manager.desiredAccuracy = kCLLocationAccuracyBestForNavigation
         manager.activityType = .otherNavigation
         manager.pausesLocationUpdatesAutomatically = false
+        // Load resorts.json off the main thread so cold launch never stalls.
+        catalogTask = Task { [weak self] in
+            let loaded = await Task.detached(priority: .userInitiated) { ResortCatalog.bundled }.value
+            guard let self else { return }
+            self.catalog = loaded
+            if let loc = self.lastLocation, loc.horizontalAccuracy >= 0, loc.horizontalAccuracy < 200 {
+                self.updateResort(at: loc.coordinate)
+                self.publish()
+                self.refreshWeatherIfDue(at: loc.coordinate)
+            }
+        }
     }
 
     func start() {
@@ -54,17 +84,15 @@ final class RideTracker: NSObject {
         data.speedMPH = location.speed >= 0 ? Self.mph(location.speed) : nil
 
         #if targetEnvironment(simulator)
-        let metres: Double? = SimulatedCamera.altitude ?? location.altitude  // simulated GPS has no altitude
+        altitude.add(SimulatedCamera.altitude ?? location.altitude, accuracy: 5)  // simulated GPS has no altitude
         #else
-        let metres: Double? = location.verticalAccuracy > 0 ? location.altitude : nil
+        altitude.add(location.altitude, accuracy: location.verticalAccuracy)
         #endif
-        if let metres {
-            altitude = altitude.map { $0 + (metres - $0) * 0.5 } ?? metres
-            data.altitudeFeet = Int((altitude! * 3.28084).rounded())
-        }
+        data.altitudeFeet = altitude.metres.map { Int(($0 * 3.28084).rounded()) }
 
         if location.horizontalAccuracy < 200 { updateResort(at: location.coordinate) }
-        if motionHeading == nil, location.course >= 0, location.speed > 1 {
+        let hasMotionHeading = motionState.withLock { $0.smoothedHeading != nil }
+        if !hasMotionHeading, location.course >= 0, location.speed > 1 {
             data.heading = Int(location.course.rounded()) % 360
         }
         publish()
@@ -72,6 +100,7 @@ final class RideTracker: NSObject {
     }
 
     private func updateResort(at coordinate: CLLocationCoordinate2D) {
+        guard let catalog else { return }
         let found = catalog.resort(at: coordinate)
         if found !== resort {
             resort = found
@@ -96,7 +125,11 @@ final class RideTracker: NSObject {
 
     static func mph(_ metresPerSecond: Double) -> Int { Int((metresPerSecond * 2.236936).rounded()) }
 
-    private func publish() { hud.update(data) }
+    private func publish() {
+        guard data != lastPublished else { return }
+        lastPublished = data
+        hud.update(data)
+    }
 
     // MARK: Compass
 
@@ -110,20 +143,26 @@ final class RideTracker: NSObject {
         guard available.contains(frame) else { return }
         motion.deviceMotionUpdateInterval = 1 / 15
         motion.showsDeviceMovementDisplay = true
-        motion.startDeviceMotionUpdates(using: frame, to: .main) { [weak self] sample, _ in
-            guard let rotation = sample?.attitude.rotationMatrix else { return }
-            MainActor.assumeIsolated { self?.updateHeading(m31: rotation.m31, m32: rotation.m32) }
+        // Deliver motion on a background queue; only wake the main thread when heading actually changes.
+        motion.startDeviceMotionUpdates(using: frame, to: motionQueue) { [weak self] sample, _ in
+            guard let self, let rotation = sample?.attitude.rotationMatrix else { return }
+            let changedDegrees: Int? = self.motionState.withLock { state in
+                guard let target = Heading.camera(m31: rotation.m31, m32: rotation.m32, facingFront: state.facingFront) else { return nil }
+                let heading = Heading.smooth(state.smoothedHeading, toward: target)
+                state.smoothedHeading = heading
+                let degrees = Int(heading.rounded()) % 360
+                guard degrees != state.lastDegrees else { return nil }
+                state.lastDegrees = degrees
+                return degrees
+            }
+            if let degrees = changedDegrees {
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, self.data.heading != degrees else { return }
+                    self.data.heading = degrees
+                    self.publish()
+                }
+            }
         }
-    }
-
-    private func updateHeading(m31: Double, m32: Double) {
-        guard let target = Heading.camera(m31: m31, m32: m32, facingFront: facingFront) else { return }
-        let heading = Heading.smooth(motionHeading, toward: target)
-        motionHeading = heading
-        let degrees = Int(heading.rounded()) % 360
-        guard degrees != data.heading else { return }
-        data.heading = degrees
-        publish()
     }
 
     // MARK: Weather

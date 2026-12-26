@@ -5,7 +5,7 @@ struct WeatherReport: Codable, Equatable {
     var temperatureF: Int
     var symbol: String
     var condition: String
-    /// For example `10" overnight`; nil when no snow worth mentioning fell or is coming.
+    /// For example `10" snow overnight`; nil when no snow worth mentioning fell or is coming.
     var snow: String?
 }
 
@@ -67,8 +67,8 @@ enum WeatherService {
             return inches >= 0.5 ? "\(Int(inches.rounded()))\"" : nil
         }
 
-        if now < today + "T16:00", let fell = night(endingOn: index) { return fell + " overnight" }
-        return night(endingOn: index + 1).map { $0 + " tonight" }
+        if now < today + "T16:00", let fell = night(endingOn: index) { return fell + " snow overnight" }
+        return night(endingOn: index + 1).map { $0 + " snow tonight" }
     }
 
     /// WMO weather codes to SF Symbols.

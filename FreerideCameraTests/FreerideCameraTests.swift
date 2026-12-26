@@ -56,6 +56,26 @@ final class HeadingTests: XCTestCase {
     }
 }
 
+final class AltitudeTests: XCTestCase {
+    private func run(_ fixes: [Double], accuracy: Double = 5) -> [Double?] {
+        var filter = AltitudeFilter()
+        return fixes.map { filter.add($0, accuracy: accuracy); return filter.metres }
+    }
+
+    func testEarlyWrongFixesAreNotShown() {
+        // The kind of start seen on the iPhone: wrong and right fixes mixed.
+        XCTAssertEqual(run([47, 1490, 47, 1437, 1437, 1437]), [nil, nil, nil, nil, nil, 1437])
+        XCTAssertEqual(run([1437, 1437, 1437], accuracy: 90), [nil, nil, nil])
+    }
+
+    func testFollowsAFastDescentAndIgnoresASpike() throws {
+        let descent = (0..<30).map { 2800 - Double($0) * 12 }
+        let last = try XCTUnwrap(run(descent).last ?? nil)
+        XCTAssertEqual(last, descent.last!, accuracy: 15)
+        XCTAssertEqual(run([1437, 1437, 1437, 47, 1437]).last, 1437)
+    }
+}
+
 final class WeatherTests: XCTestCase {
     private var times: [String] {
         ["2026-12-24", "2026-12-25", "2026-12-26"].flatMap { day in (0..<24).map { String(format: "\(day)T%02d:00", $0) } }
@@ -64,13 +84,13 @@ final class WeatherTests: XCTestCase {
 
     func testLastNightThenTonight() {
         let fall = snow(["2026-12-24T23:00": 6, "2026-12-25T03:00": 4.2, "2026-12-25T22:00": 3, "2026-12-25T12:00": 9])
-        XCTAssertEqual(WeatherService.snowSummary(now: "2026-12-25T10:15", times: times, snowfall: fall), "10\" overnight")
-        XCTAssertEqual(WeatherService.snowSummary(now: "2026-12-25T16:15", times: times, snowfall: fall), "3\" tonight")
+        XCTAssertEqual(WeatherService.snowSummary(now: "2026-12-25T10:15", times: times, snowfall: fall), "10\" snow overnight")
+        XCTAssertEqual(WeatherService.snowSummary(now: "2026-12-25T16:15", times: times, snowfall: fall), "3\" snow tonight")
     }
 
     func testForecastWhenLastNightWasDry() {
         let fall = snow(["2026-12-26T02:00": 7])
-        XCTAssertEqual(WeatherService.snowSummary(now: "2026-12-25T10:15", times: times, snowfall: fall), "7\" tonight")
+        XCTAssertEqual(WeatherService.snowSummary(now: "2026-12-25T10:15", times: times, snowfall: fall), "7\" snow tonight")
         XCTAssertNil(WeatherService.snowSummary(now: "2026-12-25T10:15", times: times, snowfall: snow([:])))
     }
 
@@ -96,12 +116,14 @@ final class ResortTests: XCTestCase {
     }
 
     func testDetection() {
-        XCTAssertGreaterThanOrEqual(catalog.resorts.count, 30)
+        XCTAssertEqual(catalog.resorts.count, 81)
         XCTAssertEqual(name(38.6847, -120.0652), "Kirkwood", "village")
         XCTAssertEqual(name(38.9353, -119.9400), "Heavenly", "California base")
         XCTAssertEqual(name(38.932067, -119.892956), "Heavenly", "Mott Canyon")
         XCTAssertEqual(name(39.1970, -120.2357), "Palisades Tahoe", "neighbour of Alpine Meadows")
         XCTAssertEqual(name(39.1643, -120.2387), "Alpine Meadows", "neighbour of Palisades Tahoe")
+        XCTAssertEqual(name(40.5810, -111.6566), "Snowbird", "neighbour of Alta")
+        XCTAssertEqual(name(40.5884, -111.6380), "Alta", "neighbour of Snowbird")
         XCTAssertNil(name(38.5816, -121.4944), "Sacramento")
     }
 
@@ -113,6 +135,25 @@ final class ResortTests: XCTestCase {
         // Kirkwood faces north, so uphill is roughly south, as on its printed map.
         XCTAssertEqual(kirkwood.uphillBearing, 180, accuracy: 50)
     }
+
+    func testFastParserMatchesJSONDecoder() throws {
+        struct File: Decodable { let resorts: [Resort] }
+        let url = try XCTUnwrap(Bundle.main.url(forResource: "resorts", withExtension: "json"))
+        let data = try Data(contentsOf: url)
+        let reference = try JSONDecoder().decode(File.self, from: data).resorts
+        let parsed = try XCTUnwrap(ResortCatalog.parse(data))
+        XCTAssertEqual(parsed.count, reference.count)
+        for (a, b) in zip(parsed, reference) {
+            XCTAssertEqual(a.name, b.name)
+            XCTAssertEqual(a.center.latitude, b.center.latitude, accuracy: 1e-6)
+            XCTAssertEqual(a.center.longitude, b.center.longitude, accuracy: 1e-6)
+            XCTAssertEqual(a.uphillBearing, b.uphillBearing, accuracy: 1e-6)
+            XCTAssertEqual(a.boundary, b.boundary)
+            XCTAssertEqual(a.lifts.count, b.lifts.count)
+            XCTAssertEqual(a.runs.count, b.runs.count)
+            XCTAssertEqual(a.extent, b.extent)
+        }
+    }
 }
 
 final class HUDTests: XCTestCase {
@@ -120,7 +161,7 @@ final class HUDTests: XCTestCase {
         let kirkwood = try XCTUnwrap(ResortCatalog.bundled.resorts.first { $0.name == "Kirkwood" })
         let run = try XCTUnwrap(kirkwood.runs.first { $0.name == "Hell's Delight" })
         return HUDData(speedMPH: 38, altitudeFeet: 9214, resortName: "Kirkwood",
-                       weather: WeatherReport(temperatureF: 20, symbol: "cloud.snow.fill", condition: "Snowing", snow: "10\" overnight"),
+                       weather: WeatherReport(temperatureF: 20, symbol: "cloud.snow.fill", condition: "Snowing", snow: "10\" snow overnight"),
                        heading: 338, map: .init(resort: kirkwood, position: run.points[1], run: run.name))
     }
 
@@ -150,6 +191,18 @@ final class HUDTests: XCTestCase {
             let luminance = pow(darkest / 255, 2.2)
             XCTAssertGreaterThan(1.05 / (luminance + 0.05), 3, "tile at \(tile.frame)")
         }
+    }
+
+    /// Attaches a picture of a snowy morning, to look at in the test report.
+    func testSnowSummaryPicture() throws {
+        let size = CGSize(width: 1080, height: 1920)
+        let hud = HUDRenderer(size: size).render(try Self.sample())
+        let base = CIImage(color: CIColor(red: 0.93, green: 0.95, blue: 0.98)).cropped(to: CGRect(origin: .zero, size: size))
+        let image = hud.tiles.reduce(base) { $1.overlay.composited(over: $0) }
+        let picture = XCTAttachment(image: UIImage(cgImage: try XCTUnwrap(CIContext().createCGImage(image, from: base.extent))))
+        picture.name = "snow"
+        picture.lifetime = .keepAlways
+        add(picture)
     }
 
     func testTilesSitInTheirCorners() throws {
@@ -270,5 +323,68 @@ final class RideTests: XCTestCase {
             XCTAssertLessThan(overlay, 175)
         }
         XCTAssertTrue(Clip.all().map(\.id).contains(clip.id))
+    }
+
+    /// 4K rides are recorded clean and get their overlay afterwards.
+    func testOverlayAddedAfterRecording() async throws {
+        XCTAssertFalse(VideoQuality(resolution: .uhd, fps: 30).canRecordTwice)
+        let size = CGSize(width: 1080, height: 1920)
+        let clip = try Clip.create(at: .distantFuture)
+        defer { try? clip.delete() }
+        let recorder = try RideRecorder(clip: clip, size: size, fps: 30, withOverlay: false, audioSettings: nil, location: nil, compositor: HUDCompositor())
+        let hud = HUDRenderer(size: size).render(try HUDTests.sample())
+        let snow = try RecorderTests.snow()
+        for frame in 0..<30 {
+            recorder.append(snow, at: CMTime(value: CMTimeValue(frame), timescale: 30), hud: hud)
+            try await Task.sleep(for: .milliseconds(15))
+        }
+        _ = try await withCheckedThrowingContinuation { next in recorder.finish { next.resume(with: $0) } }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: clip.overlayVideo.path))
+
+        try await OverlayExporter.export(clip)
+        for tile in hud.tiles {
+            let value = try await RecorderTests.darkest(tile.frame.intersection(CGRect(origin: .zero, size: size)), in: clip.overlayVideo)
+            XCTAssertLessThan(value, 175)
+        }
+        let made = try await AVURLAsset(url: clip.overlayVideo).loadTracks(withMediaType: .video)[0].load(.naturalSize)
+        XCTAssertEqual(made, size)
+        // Recording generates a cached JPEG thumbnail so Rides opens without decoding 4K HEVC.
+        let thumb = await clip.thumbnail()
+        XCTAssertNotNil(thumb)
+        XCTAssertNotNil(clip.cachedThumbnail())
+    }
+
+    func testHEVCSettingsMatchNativeIPhoneProfile() throws {
+        let s4k60 = VideoRecorder.hevcOutputSettings(size: CGSize(width: 2160, height: 3840), fps: 60, realTime: true, recommended: nil)
+        XCTAssertEqual(s4k60[AVVideoCodecKey] as? AVVideoCodecType, .hevc)
+        let c4k60 = try XCTUnwrap(s4k60[AVVideoCompressionPropertiesKey] as? [String: Any])
+        XCTAssertEqual(c4k60[AVVideoAllowFrameReorderingKey] as? Bool, true)
+        XCTAssertEqual(c4k60[AVVideoAverageBitRateKey] as? Int, 47_850_000)
+
+        let s4k30 = VideoRecorder.hevcOutputSettings(size: CGSize(width: 2160, height: 3840), fps: 30, realTime: true, recommended: nil)
+        let c4k30 = try XCTUnwrap(s4k30[AVVideoCompressionPropertiesKey] as? [String: Any])
+        XCTAssertEqual(c4k30[AVVideoAverageBitRateKey] as? Int, 22_500_000)
+
+        let sHD30 = VideoRecorder.hevcOutputSettings(size: CGSize(width: 1080, height: 1920), fps: 30, realTime: true, recommended: nil)
+        let cHD30 = try XCTUnwrap(sHD30[AVVideoCompressionPropertiesKey] as? [String: Any])
+        XCTAssertEqual(cHD30[AVVideoAverageBitRateKey] as? Int, 7_650_000)
+
+        let sHD60 = VideoRecorder.hevcOutputSettings(size: CGSize(width: 1080, height: 1920), fps: 60, realTime: true, recommended: nil)
+        let cHD60 = try XCTUnwrap(sHD60[AVVideoCompressionPropertiesKey] as? [String: Any])
+        XCTAssertEqual(cHD60[AVVideoAverageBitRateKey] as? Int, 11_650_000)
+
+        // When AVCaptureVideoDataOutput supplies native recommended settings, preserve Apple's compression dictionary verbatim.
+        let appleRecommended: [String: Any] = [
+            AVVideoCodecKey: AVVideoCodecType.hevc,
+            AVVideoWidthKey: 3840,
+            AVVideoHeightKey: 2160,
+            AVVideoCompressionPropertiesKey: ["EnableMCTF": 1, AVVideoAllowFrameReorderingKey: true, AVVideoAverageBitRateKey: 47_848_568],
+        ]
+        let merged = VideoRecorder.hevcOutputSettings(size: CGSize(width: 2160, height: 3840), fps: 60, realTime: true, recommended: appleRecommended)
+        XCTAssertEqual(merged[AVVideoWidthKey] as? Int, 2160)
+        XCTAssertEqual(merged[AVVideoHeightKey] as? Int, 3840)
+        let mergedComp = try XCTUnwrap(merged[AVVideoCompressionPropertiesKey] as? [String: Any])
+        XCTAssertEqual(mergedComp["EnableMCTF"] as? Int, 1)
+        XCTAssertEqual(mergedComp[AVVideoAverageBitRateKey] as? Int, 47_848_568)
     }
 }

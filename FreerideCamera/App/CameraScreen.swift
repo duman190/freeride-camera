@@ -9,14 +9,14 @@ struct CameraScreen: View {
             let previewHeight = min(screen.size.height, screen.size.width * 16 / 9)
             ZStack(alignment: .top) {
                 Color.black
-                PreviewView(model: model)
+                PreviewView(model: model, rotation: model.camera.screenRotation)
                     .frame(width: screen.size.width, height: previewHeight)
-                    .overlay(alignment: .bottom) { timer.padding(.bottom, 14) }
-                    .overlay { problem }
+                    .overlay(alignment: .bottom) { StatusOverlays(model: model).padding(.bottom, 14) }
+                    .overlay { ProblemOverlay(model: model) }
                 VStack(spacing: 6) {
                     Spacer()
-                    zoomRow
-                    shutterRow
+                    ZoomRow(model: model)
+                    ShutterRow(model: model, showsClips: $showsClips)
                 }
                 .padding(.horizontal, 20)
                 .padding(.bottom, 22)
@@ -35,22 +35,28 @@ struct CameraScreen: View {
         .sheet(isPresented: $showsClips, onDismiss: { Task { await model.refreshThumbnail() } }) { ClipsView() }
         .task { await model.refreshThumbnail() }
     }
+}
 
-    private var turn: Angle {
-        // Turn icons the short way round.
-        .degrees(Double(model.camera.screenRotation == 270 ? -90 : model.camera.screenRotation))
-    }
+private func iconTurn(for rotation: Int) -> Angle {
+    // Turn icons the short way round.
+    .degrees(Double(rotation == 270 ? -90 : rotation))
+}
 
-    // MARK: Zoom
+/// Isolated subview so high-frequency pinch/ramp zoom updates never re-evaluate the shutter bar or preview.
+private struct ZoomRow: View {
+    let model: CameraModel
 
-    private var zoomRow: some View {
-        let state = model.camera
-        let active = ZoomOption.active(in: state.zoomOptions, at: state.zoom)
-        return HStack(spacing: 8) {
-            ForEach(state.zoomOptions, id: \.self) { option in
+    var body: some View {
+        let options = model.camera.zoomOptions
+        let zoom = model.zoom
+        let multiplier = model.camera.displayMultiplier
+        let turn = iconTurn(for: model.camera.screenRotation)
+        let active = ZoomOption.active(in: options, at: zoom)
+        HStack(spacing: 8) {
+            ForEach(options, id: \.self) { option in
                 let isActive = option == active
                 Button { model.select(option) } label: {
-                    Text(isActive ? ZoomOption.text(state.zoom * state.displayMultiplier) + "x" : ZoomOption.text(option.display))
+                    Text(isActive ? ZoomOption.text(zoom * multiplier) + "x" : ZoomOption.text(option.display))
                         .font(.system(size: isActive ? 15 : 13, weight: .semibold, design: .rounded).monospacedDigit())
                         .foregroundStyle(isActive ? .yellow : .white)
                         .rotationEffect(turn)
@@ -63,10 +69,14 @@ struct CameraScreen: View {
         }
         .animation(.snappy, value: turn)
     }
+}
 
-    // MARK: Shutter
+private struct ShutterRow: View {
+    let model: CameraModel
+    @Binding var showsClips: Bool
 
-    private var shutterRow: some View {
+    var body: some View {
+        let turn = iconTurn(for: model.camera.screenRotation)
         HStack {
             Button { showsClips = true } label: {
                 Group {
@@ -102,8 +112,8 @@ struct CameraScreen: View {
 
             HStack(spacing: 8) {
                 VStack(spacing: 0) {
-                    qualityButton(model.camera.quality.resolution.rawValue, "Resolution", model.toggleResolution)
-                    qualityButton("\(model.camera.quality.fps)", "Frames per second", model.toggleFrameRate)
+                    qualityButton(model.camera.quality.resolution.rawValue, "Resolution", turn: turn, model.toggleResolution)
+                    qualityButton("\(model.camera.quality.fps)", "Frames per second", turn: turn, model.toggleFrameRate)
                 }
                 Button(action: model.flip) {
                     Image(systemName: "arrow.triangle.2.circlepath")
@@ -121,7 +131,7 @@ struct CameraScreen: View {
         .foregroundStyle(.white)
     }
 
-    private func qualityButton(_ value: String, _ name: String, _ action: @escaping () -> Void) -> some View {
+    private func qualityButton(_ value: String, _ name: String, turn: Angle, _ action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Text(value)
                 .font(.system(size: 14, weight: .bold, design: .rounded))
@@ -132,22 +142,39 @@ struct CameraScreen: View {
         .accessibilityLabel(name)
         .accessibilityValue(value)
     }
+}
 
-    // MARK: Overlays
+private struct StatusOverlays: View {
+    let model: CameraModel
 
-    @ViewBuilder private var timer: some View {
-        if let start = model.recordingStart {
-            Text(start, style: .timer)
-                .font(.system(size: 16, weight: .semibold, design: .rounded).monospacedDigit())
-                .foregroundStyle(.white)
-                .padding(.horizontal, 9)
-                .padding(.vertical, 3)
-                .background(.red, in: .capsule)
-                .accessibilityLabel("Recording time")
+    var body: some View {
+        VStack {
+            if let start = model.recordingStart {
+                Text(start, style: .timer)
+                    .font(.system(size: 16, weight: .semibold, design: .rounded).monospacedDigit())
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 3)
+                    .background(.red, in: .capsule)
+                    .accessibilityLabel("Recording time")
+            }
+            if model.pendingOverlays > 0, !model.isRecording {
+                Label("Adding overlay…", systemImage: "wand.and.stars")
+                    .font(.system(size: 13, weight: .semibold, design: .rounded))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(.black.opacity(0.5), in: .capsule)
+                    .accessibilityHint("Keep the app open. The video then appears in Photos.")
+            }
         }
     }
+}
 
-    @ViewBuilder private var problem: some View {
+private struct ProblemOverlay: View {
+    let model: CameraModel
+
+    var body: some View {
         if let problem = model.camera.problem {
             switch problem {
             case .cameraDenied:

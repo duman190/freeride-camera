@@ -3,6 +3,7 @@ import SwiftUI
 /// The live picture with the HUD on top, laid out exactly as it is recorded.
 struct PreviewView: UIViewRepresentable {
     let model: CameraModel
+    let rotation: Int
 
     func makeUIView(context: Context) -> PreviewUIView {
         let view = PreviewUIView(model: model)
@@ -13,7 +14,7 @@ struct PreviewView: UIViewRepresentable {
     }
 
     func updateUIView(_ view: PreviewUIView, context: Context) {
-        view.rotation = model.camera.screenRotation
+        view.rotation = rotation
     }
 }
 
@@ -39,7 +40,6 @@ final class PreviewUIView: UIView {
 
     func show(_ frame: HUDFrame) {
         hudLayer.show(frame)
-        setNeedsLayout()
     }
 
     override func layoutSubviews() {
@@ -53,8 +53,8 @@ final class PreviewUIView: UIView {
     }
 
     @objc private func pinch(_ gesture: UIPinchGestureRecognizer) {
-        if gesture.state == .began { pinchStart = model.camera.zoom }
-        model.source.setZoom(pinchStart * gesture.scale, animated: false)
+        if gesture.state == .began { pinchStart = model.zoom }
+        model.pinchZoom(pinchStart * gesture.scale)
     }
 
     @objc private func tap(_ gesture: UITapGestureRecognizer) {
