@@ -127,6 +127,7 @@ final class HUDCompositor: @unchecked Sendable {
         let device: MTLDevice
         let queue: MTLCommandQueue
         let pipeline: MTLComputePipelineState
+        let inPlacePipeline: MTLComputePipelineState?
         let hlgTilePipeline: MTLComputePipelineState
     }
 
@@ -141,7 +142,14 @@ final class HUDCompositor: @unchecked Sendable {
               let hlgPipeline = try? device.makeComputePipelineState(function: hlgFn) else {
             return nil
         }
-        return SharedMetal(device: device, queue: queue, pipeline: pipeline, hlgTilePipeline: hlgPipeline)
+        let inPlacePipeline: MTLComputePipelineState? = if device.readWriteTextureSupport == .tier2,
+            let fn = library.makeFunction(name: "compositeHUDTileNV12InPlace") {
+            try? device.makeComputePipelineState(function: fn)
+        } else {
+            nil
+        }
+        return SharedMetal(device: device, queue: queue, pipeline: pipeline,
+                           inPlacePipeline: inPlacePipeline, hlgTilePipeline: hlgPipeline)
     }()
 
     private var textureCache: CVMetalTextureCache?
@@ -156,6 +164,8 @@ final class HUDCompositor: @unchecked Sendable {
     private var tileTextureOrder: [TileCacheKey] = []
     private struct TextureKey: Hashable { let width: Int; let height: Int; let isHDR: Bool }
     private var recycledTextures: [TextureKey: [MTLTexture]] = [:]
+    /// Reusable private scratch planes used only on Tier-1 GPUs (iOS Simulator) where `rg` `read_write` isn't supported.
+    private var scratchPlanes: (key: TextureKey, y: MTLTexture, uv: MTLTexture)?
 
     private func ensureTextureCache(for device: MTLDevice) -> CVMetalTextureCache? {
         if !cacheInitialized {
@@ -194,6 +204,132 @@ final class HUDCompositor: @unchecked Sendable {
         }
         drawCoreImage(tiles, over: source, into: target, placement: placement)
         return nil
+    }
+
+    /// Blends HUD tiles in-place onto `target` inside an existing `MTLCommandBuffer` (zero 12 MB blit copy on real iPhones,
+    /// pure-Metal scratch copy on Tier-1 Simulator GPUs so there is never a CoreImage color-range shift).
+    func encodeOverlayInPlace(_ hud: HUDFrame?, into target: CVPixelBuffer, placement: HUDPlacement? = nil,
+                              commandBuffer: MTLCommandBuffer) -> Bool {
+        let tiles = hud?.tiles ?? []
+        guard !tiles.isEmpty else { return true }
+        guard let metal = Self.sharedMetal,
+              metal.device === commandBuffer.device,
+              let cache = ensureTextureCache(for: metal.device) else { return false }
+        let pixelFormat = CVPixelBufferGetPixelFormatType(target)
+        let isHDR = pixelFormat == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
+        guard isHDR || pixelFormat == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange else { return false }
+        let lumaFormat: MTLPixelFormat = isHDR ? .r16Unorm : .r8Unorm
+        let chromaFormat: MTLPixelFormat = isHDR ? .rg16Unorm : .rg8Unorm
+        if isHDR { Self.tagHLG(target) }
+        let width = CVPixelBufferGetWidth(target), height = CVPixelBufferGetHeight(target)
+        let chromaW = CVPixelBufferGetWidthOfPlane(target, 1), chromaH = CVPixelBufferGetHeightOfPlane(target, 1)
+
+        var dstYRef: CVMetalTexture?, dstUVRef: CVMetalTexture?
+        guard CVMetalTextureCacheCreateTextureFromImage(nil, cache, target, nil, lumaFormat, width, height, 0, &dstYRef) == kCVReturnSuccess,
+              CVMetalTextureCacheCreateTextureFromImage(nil, cache, target, nil, chromaFormat, chromaW, chromaH, 1, &dstUVRef) == kCVReturnSuccess,
+              let dstY = dstYRef.flatMap(CVMetalTextureGetTexture),
+              let dstUV = dstUVRef.flatMap(CVMetalTextureGetTexture) else { return false }
+
+        var resolvedTiles: [(tile: HUDTile, texture: MTLTexture)] = []
+        resolvedTiles.reserveCapacity(tiles.count)
+        for tile in tiles {
+            if let tileTex = texture(for: tile.image, isHDR: isHDR, metal: metal, commandBuffer: commandBuffer) {
+                resolvedTiles.append((tile, tileTex))
+            }
+        }
+        guard !resolvedTiles.isEmpty else { return true }
+        let placement = placement ?? HUDPlacement(size: CGSize(width: width, height: height))
+
+        let useInPlace = metal.inPlacePipeline != nil
+        var srcYForFallback: MTLTexture?
+        var srcUVForFallback: MTLTexture?
+        if !useInPlace {
+            let key = TextureKey(width: width, height: height, isHDR: isHDR)
+            let scratch: (y: MTLTexture, uv: MTLTexture)
+            if let existing = scratchPlanes, existing.key == key {
+                scratch = (existing.y, existing.uv)
+            } else {
+                let yDesc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: lumaFormat, width: width, height: height, mipmapped: false)
+                yDesc.usage = .shaderRead; yDesc.storageMode = .private
+                let uvDesc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: chromaFormat, width: chromaW, height: chromaH, mipmapped: false)
+                uvDesc.usage = .shaderRead; uvDesc.storageMode = .private
+                guard let sy = metal.device.makeTexture(descriptor: yDesc),
+                      let suv = metal.device.makeTexture(descriptor: uvDesc) else { return false }
+                scratchPlanes = (key, sy, suv)
+                scratch = (sy, suv)
+            }
+            if let blit = commandBuffer.makeBlitCommandEncoder() {
+                blit.copy(from: dstY, sourceSlice: 0, sourceLevel: 0,
+                          sourceOrigin: MTLOrigin(x: 0, y: 0, z: 0),
+                          sourceSize: MTLSize(width: width, height: height, depth: 1),
+                          to: scratch.y, destinationSlice: 0, destinationLevel: 0,
+                          destinationOrigin: MTLOrigin(x: 0, y: 0, z: 0))
+                blit.copy(from: dstUV, sourceSlice: 0, sourceLevel: 0,
+                          sourceOrigin: MTLOrigin(x: 0, y: 0, z: 0),
+                          sourceSize: MTLSize(width: chromaW, height: chromaH, depth: 1),
+                          to: scratch.uv, destinationSlice: 0, destinationLevel: 0,
+                          destinationOrigin: MTLOrigin(x: 0, y: 0, z: 0))
+                blit.endEncoding()
+            }
+            srcYForFallback = scratch.y
+            srcUVForFallback = scratch.uv
+        }
+
+        guard let compute = commandBuffer.makeComputeCommandEncoder() else { return true }
+        let activePipeline = metal.inPlacePipeline ?? metal.pipeline
+        compute.setComputePipelineState(activePipeline)
+        if useInPlace {
+            compute.setTexture(dstY, index: 0)
+            compute.setTexture(dstUV, index: 1)
+        } else {
+            compute.setTexture(srcYForFallback, index: 0)
+            compute.setTexture(srcUVForFallback, index: 1)
+            compute.setTexture(dstY, index: 2)
+            compute.setTexture(dstUV, index: 3)
+        }
+
+        let tgW = max(1, activePipeline.threadExecutionWidth)
+        let tgH = max(1, min(16, activePipeline.maxTotalThreadsPerThreadgroup / tgW))
+        let threadsPerGroup = MTLSize(width: tgW, height: tgH, depth: 1)
+        let tileTexIndex = useInPlace ? 2 : 4
+
+        for (tile, tileTex) in resolvedTiles {
+            let tw = tile.image.width, th = tile.image.height
+            let origin = SIMD2<Int32>(Int32(tile.frame.minX.rounded()), Int32(tile.frame.minY.rounded()))
+            let place = placement.transform
+            let stored = CGRect(x: Int(origin.x), y: Int(origin.y), width: tw, height: th).applying(place.inverted())
+            let clampedMinX = max(0, Int(stored.minX.rounded()))
+            let clampedMinY = max(0, Int(stored.minY.rounded()))
+            let clampedMaxX = min(width, Int(stored.maxX.rounded()))
+            let clampedMaxY = min(height, Int(stored.maxY.rounded()))
+            guard clampedMaxX > clampedMinX, clampedMaxY > clampedMinY else { continue }
+
+            let cxStart = clampedMinX / 2, cyStart = clampedMinY / 2
+            let gridW = (clampedMaxX + 1) / 2 - cxStart, gridH = (clampedMaxY + 1) / 2 - cyStart
+            guard gridW > 0, gridH > 0 else { continue }
+
+            var uniforms = TileUniforms(
+                tileOrigin: origin,
+                tileSize: SIMD2<Int32>(Int32(tw), Int32(th)),
+                chromaStart: SIMD2<Int32>(Int32(cxStart), Int32(cyStart)),
+                videoSize: SIMD2<Int32>(Int32(width), Int32(height)),
+                uprightX: SIMD2<Int32>(Int32(place.a.rounded()), Int32(place.b.rounded())),
+                uprightY: SIMD2<Int32>(Int32(place.c.rounded()), Int32(place.d.rounded())),
+                uprightOrigin: SIMD2<Int32>(Int32((place.tx + (place.a + place.c - 1) / 2).rounded()),
+                                            Int32((place.ty + (place.b + place.d - 1) / 2).rounded())),
+                isHDR: isHDR ? 1 : 0
+            )
+            compute.setTexture(tileTex, index: tileTexIndex)
+            compute.setBytes(&uniforms, length: MemoryLayout<TileUniforms>.stride, index: 0)
+            let groups = MTLSize(width: (gridW + tgW - 1) / tgW, height: (gridH + tgH - 1) / tgH, depth: 1)
+            compute.dispatchThreadgroups(groups, threadsPerThreadgroup: threadsPerGroup)
+        }
+        compute.endEncoding()
+
+        let inUse = [dstYRef, dstUVRef]
+        commandBuffer.addCompletedHandler { _ in withExtendedLifetime(inUse) {} }
+        CVMetalTextureCacheFlush(cache, 0)
+        return true
     }
 
     private func encodeMetal(tiles: [HUDTile], over source: CVPixelBuffer, into target: CVPixelBuffer,
@@ -555,6 +691,98 @@ final class HUDCompositor: @unchecked Sendable {
             float outCb = (grey + chromaRange * (avgRGB.b - luma) / cbToB) / full;
             float outCr = (grey + chromaRange * (avgRGB.r - luma) / crToR) / full;
             dstUV.write(float4(outCb, outCr, 0.0f, 1.0f), uint2(chromaPos));
+        }
+    }
+
+    /// Blends one HUD tile in-place over an already-rendered NV12 target (avoids a full 4K blit copy in fused 3D/side-by-side exports).
+    kernel void compositeHUDTileNV12InPlace(
+        texture2d<float, access::read_write> yTex [[texture(0)]],
+        texture2d<float, access::read_write> uvTex [[texture(1)]],
+        texture2d<float, access::read> tileTex [[texture(2)]],
+        constant TileUniforms &u [[buffer(0)]],
+        uint2 gid [[thread_position_in_grid]]
+    ) {
+        int2 chromaPos = u.chromaStart + int2(gid);
+        int2 basePx = chromaPos * 2;
+        if (basePx.x >= u.videoSize.x || basePx.y >= u.videoSize.y || chromaPos.x < 0 || chromaPos.y < 0) {
+            return;
+        }
+
+        float4 s[4];
+        int2 px[4];
+        bool anyVisible = false;
+
+        for (int dy = 0; dy < 2; ++dy) {
+            for (int dx = 0; dx < 2; ++dx) {
+                int idx = dy * 2 + dx;
+                int2 vp = basePx + int2(dx, dy);
+                px[idx] = vp;
+                int2 tp = vp.x * u.uprightX + vp.y * u.uprightY + u.uprightOrigin - u.tileOrigin;
+                if (tp.x >= 0 && tp.y >= 0 && tp.x < u.tileSize.x && tp.y < u.tileSize.y) {
+                    float4 sample = tileTex.read(uint2(tp));
+                    s[idx] = sample;
+                    if (sample.a > 0.001f) {
+                        anyVisible = true;
+                    }
+                } else {
+                    s[idx] = float4(0.0f);
+                }
+            }
+        }
+
+        if (!anyVisible) {
+            return;
+        }
+
+        float2 cbcrNorm = uvTex.read(uint2(chromaPos)).rg;
+        bool hdr = u.isHDR != 0;
+        float full = hdr ? 65535.0f / 64.0f : 255.0f;
+        float black = hdr ? 64.0f : 16.0f, lumaRange = hdr ? 876.0f : 219.0f;
+        float grey = hdr ? 512.0f : 128.0f, chromaRange = hdr ? 896.0f : 224.0f;
+        float kr = hdr ? 0.2627f : 0.2126f, kb = hdr ? 0.0593f : 0.0722f, kg = 1.0f - kr - kb;
+        float crToR = 2.0f * (1.0f - kr), cbToB = 2.0f * (1.0f - kb);
+        float cb = (cbcrNorm.x * full - grey) / chromaRange;
+        float cr = (cbcrNorm.y * full - grey) / chromaRange;
+
+        float3 avgRGB = float3(0.0f);
+        float count = 0.0f;
+
+        for (int idx = 0; idx < 4; ++idx) {
+            int2 vp = px[idx];
+            if (vp.x >= u.videoSize.x || vp.y >= u.videoSize.y) {
+                continue;
+            }
+            float yNorm = yTex.read(uint2(vp)).r;
+            float y = (yNorm * full - black) / lumaRange;
+
+            float3 dstRGB = float3(
+                y + crToR * cr,
+                y - (kb * cbToB * cb + kr * crToR * cr) / kg,
+                y + cbToB * cb
+            );
+
+            float4 src = s[idx];
+            if (!hdr) {
+                dstRGB = saturate(dstRGB);
+            }
+            float3 outRGB = src.rgb + dstRGB * (1.0f - src.a);
+            if (!hdr) { outRGB = saturate(outRGB); }
+
+            if (src.a > 0.001f) {
+                float outY = (black + lumaRange * dot(outRGB, float3(kr, kg, kb))) / full;
+                yTex.write(float4(outY, 0.0f, 0.0f, 1.0f), uint2(vp));
+            }
+
+            avgRGB += outRGB;
+            count += 1.0f;
+        }
+
+        if (count > 0.0f) {
+            avgRGB /= count;
+            float luma = dot(avgRGB, float3(kr, kg, kb));
+            float outCb = (grey + chromaRange * (avgRGB.b - luma) / cbToB) / full;
+            float outCr = (grey + chromaRange * (avgRGB.r - luma) / crToR) / full;
+            uvTex.write(float4(outCb, outCr, 0.0f, 1.0f), uint2(chromaPos));
         }
     }
     """

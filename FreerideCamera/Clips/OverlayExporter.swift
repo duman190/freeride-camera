@@ -24,19 +24,20 @@ enum OverlayExporter {
         var naturalSize = try await videoTrack.load(.naturalSize)
         var preferredTransform = try await videoTrack.load(.preferredTransform)
         // Working out the depth takes most of the time, unless playing it did that already.
-        var view: AVVideoComposition?, one: CGSize?
+        var depthInstruction: Depth3DView.Instruction?, one: CGSize?
         let before = style.is3D && !DepthMaker.isReady(clip, source) ? 0.5 : 0
         // As sharp and as large as the original.
         var bitRate = try await Double(videoTrack.load(.estimatedDataRate))
         if style.is3D || style.besideOriginal {
             let depth = style.is3D ? try await DepthMaker.depth(for: clip, video: source) { progress(min($0, 1) * before) } : nil
             // Two 4K videos next to each other would be too large for most screens and apps: together they are about 4K.
-            let composition = try await Depth3DView.composition(for: asset, depth: depth, start: start, shortSide: style.besideOriginal ? 1440 : nil,
-                                                                besideOriginal: style.besideOriginal)
-            bitRate *= max(1, composition.renderSize.width * composition.renderSize.height / (naturalSize.width * naturalSize.height))
-            (naturalSize, preferredTransform) = (composition.renderSize, .identity)  // it comes out upright
-            view = composition
-            if style.besideOriginal { one = (composition.instructions.first as? Depth3DView.Instruction)?.size }
+            let (inst, renderSize) = try await Depth3DView.instruction(for: videoTrack, depth: depth, start: start,
+                                                                       shortSide: style.besideOriginal ? 1440 : nil,
+                                                                       besideOriginal: style.besideOriginal)
+            bitRate *= max(1, renderSize.width * renderSize.height / (naturalSize.width * naturalSize.height))
+            (naturalSize, preferredTransform) = (renderSize, .identity)  // it comes out upright
+            depthInstruction = inst
+            if style.besideOriginal { one = inst.size }
         }
         let format = try await videoTrack.load(.formatDescriptions).first
         let transfer = format.flatMap { CMFormatDescriptionGetExtension($0, extensionKey: kCMFormatDescriptionExtension_TransferFunction) }
@@ -52,7 +53,7 @@ enum OverlayExporter {
         try? FileManager.default.removeItem(at: partial)
 
         let pipeline = try Pipeline(
-            asset: asset, videoTrack: videoTrack, view: view, audioTrack: audioTrack, audioFormatHint: audioFormatHint,
+            asset: asset, videoTrack: videoTrack, depthInstruction: depthInstruction, audioTrack: audioTrack, audioFormatHint: audioFormatHint,
             naturalSize: naturalSize, preferredTransform: preferredTransform, fps: fps, bitRate: Int(bitRate), isHDR: isHDR,
             metadata: metadata, timeline: timeline, one: one, trim: trim, outputURL: partial,
             progress: { progress(before + (1 - before) * (duration > 0 ? min(1, ($0 - start) / duration) : 0)) })
@@ -96,6 +97,8 @@ enum OverlayExporter {
         private let renderer: HUDRenderer
         private let placement: HUDPlacement
         private let compositor = HUDCompositor()
+        private let depthInstruction: Depth3DView.Instruction?
+        private let depthPainter: Depth3DView.Painter?
         private var pixelBufferPool: CVPixelBufferPool?
         /// Where the finished video begins, when the original is beside it, and what is written on the original.
         private let place: CGPoint
@@ -112,7 +115,7 @@ enum OverlayExporter {
         private var ringHead = 0
         private var ringCount = 0
 
-        init(asset: AVAsset, videoTrack: AVAssetTrack, view: AVVideoComposition?, audioTrack: AVAssetTrack?,
+        init(asset: AVAsset, videoTrack: AVAssetTrack, depthInstruction: Depth3DView.Instruction?, audioTrack: AVAssetTrack?,
              audioFormatHint: CMFormatDescription?, naturalSize: CGSize, preferredTransform: CGAffineTransform,
              fps: Int, bitRate: Int, isHDR: Bool, metadata: [AVMetadataItem], timeline: RideTimeline, one: CGSize?,
              trim: CMTimeRange?, outputURL: URL,
@@ -120,6 +123,13 @@ enum OverlayExporter {
             self.progress = progress
             self.timeline = timeline
             self.trim = trim
+            self.depthInstruction = depthInstruction
+            if depthInstruction != nil {
+                guard let painter = Depth3DView.Painter() else { throw VideoRecorder.Failure.cannotWrite }
+                self.depthPainter = painter
+            } else {
+                self.depthPainter = nil
+            }
             // Apple's recorder stores the picture as the sensor sees it, with a note on how to turn it.
             placement = HUDPlacement(transform: preferredTransform, size: naturalSize)
             let whole = placement.uprightSize, one = one ?? whole
@@ -130,18 +140,12 @@ enum OverlayExporter {
 
             reader = try AVAssetReader(asset: asset)
             if let trim { reader.timeRange = trim }
-            let pictures: [String: Any] = [
+            // Direct track decoding avoids AVAssetReaderVideoCompositionOutput overhead & intermediate 4K copies.
+            videoOutput = AVAssetReaderTrackOutput(track: videoTrack, outputSettings: [
                 kCVPixelBufferPixelFormatTypeKey as String: pixelFormat,
                 kCVPixelBufferIOSurfacePropertiesKey as String: [:],
                 kCVPixelBufferMetalCompatibilityKey as String: true,
-            ]
-            if let view {
-                let output = AVAssetReaderVideoCompositionOutput(videoTracks: [videoTrack], videoSettings: pictures)
-                output.videoComposition = view
-                videoOutput = output
-            } else {
-                videoOutput = AVAssetReaderTrackOutput(track: videoTrack, outputSettings: pictures)
-            }
+            ])
             videoOutput.alwaysCopiesSampleData = false
             guard reader.canAdd(videoOutput) else { throw VideoRecorder.Failure.cannotWrite }
             reader.add(videoOutput)
@@ -160,7 +164,8 @@ enum OverlayExporter {
             writer = try AVAssetWriter(outputURL: outputURL, fileType: .mov)
             writer.metadata = metadata
 
-            let videoSettings = VideoRecorder.hevcOutputSettings(size: naturalSize, fps: fps, realTime: false, recommended: nil,
+            // Native real-time hardware HEVC mode matches Apple Camera's AVE path for ~2x faster 4K60 throughput at the same bitrate.
+            let videoSettings = VideoRecorder.hevcOutputSettings(size: naturalSize, fps: fps, realTime: true, recommended: nil,
                                                                  bitRate: bitRate > 1_000_000 ? bitRate : nil, hdr: isHDR)
             videoInput = AVAssetWriterInput(mediaType: .video, outputSettings: videoSettings)
             videoInput.expectsMediaDataInRealTime = false
@@ -334,7 +339,25 @@ enum OverlayExporter {
                     } else {
                         hud = original.map { HUDFrame(size: placement.uprightSize, data: HUDData(), tiles: [$0]) }
                     }
-                    let commands = compositor.enqueue(hud, over: source, into: target, placement: placement)
+                    let commands: MTLCommandBuffer?
+                    if let depthInstruction, let depthPainter {
+                        guard let cmdBuf = depthPainter.makeCommandBuffer() else { throw VideoRecorder.Failure.cannotWrite }
+                        try depthPainter.encode(source, into: target, at: time.seconds - depthInstruction.start, depthInstruction, into: cmdBuf)
+                        if let hud, !hud.tiles.isEmpty {
+                            if !compositor.encodeOverlayInPlace(hud, into: target, placement: placement, commandBuffer: cmdBuf) {
+                                // Fallback for GPUs without tier-2 read_write textures: wait for 3D then CoreImage HUD.
+                                cmdBuf.commit()
+                                cmdBuf.waitUntilCompleted()
+                                compositor.drawCoreImage(hud.tiles, over: target, into: target, placement: placement)
+                                pending = PendingFrame(source: sample, target: target, time: time, commands: nil)
+                                return
+                            }
+                        }
+                        cmdBuf.commit()
+                        commands = cmdBuf
+                    } else {
+                        commands = compositor.enqueue(hud, over: source, into: target, placement: placement)
+                    }
                     pending = PendingFrame(source: sample, target: target, time: time, commands: commands)
                 }
                 if eof { return }

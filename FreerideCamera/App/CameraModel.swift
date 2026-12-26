@@ -26,6 +26,8 @@ final class CameraModel {
     @ObservationIgnored private let recorder: RecorderBox
     @ObservationIgnored private var overlayTask: Task<Void, Never>?
     @ObservationIgnored private var moveTask: Task<Void, Never>?
+    /// Reuses an already-fetched `RideVideo` when exporting directly from `ClipPlayer` (skips redundant Photos fetch).
+    @ObservationIgnored private var pendingExportVideos: [Clip.ID: RideVideo] = [:]
     @ObservationIgnored private let heavyImpact = UIImpactFeedbackGenerator(style: .heavy)
     @ObservationIgnored private let mediumImpact = UIImpactFeedbackGenerator(style: .medium)
     @ObservationIgnored private let lightImpact = UIImpactFeedbackGenerator(style: .light)
@@ -278,9 +280,10 @@ final class CameraModel {
     }
 
     /// Makes a version with the overlay, in 3D or both, and adds it to Photos, next to the original.
-    func export(_ clip: Clip, _ style: ExportStyle) {
+    func export(_ clip: Clip, _ style: ExportStyle, video: RideVideo? = nil) {
         guard !exporting.contains(clip) else { return }
         clip.wantedExport = style
+        if let video { pendingExportVideos[clip.id] = video }
         exporting.append(clip)
         makeOverlays()
     }
@@ -294,6 +297,7 @@ final class CameraModel {
             await moveTask?.value
             while !Task.isCancelled, let clip = exporting.first, await makeOverlay(clip) {
                 clip.wantedExport = nil
+                pendingExportVideos.removeValue(forKey: clip.id)
                 exporting.removeAll { $0 == clip }
             }
             if !Task.isCancelled { overlayTask = nil }
@@ -306,10 +310,16 @@ final class CameraModel {
         exportTimeLeft = TimeLeft()
         guard FileManager.default.fileExists(atPath: clip.folder.path) else { return true }  // deleted meanwhile
         let style = clip.wantedExport ?? ExportStyle()
+        let cachedVideo: RideVideo? = pendingExportVideos[clip.id].flatMap { video in
+            if let urlAsset = video.asset as? AVURLAsset, urlAsset.url == clip.cleanVideo, !clip.hasLocalVideo {
+                return nil  // cleanVideo moved to Photos since Export was tapped
+            }
+            return video
+        }
         do {
             if !FileManager.default.fileExists(atPath: clip.overlayVideo.path) {
                 let lastPercent = OSAllocatedUnfairLock(initialState: -1)
-                try await OverlayExporter.export(clip, style: style) { progress in
+                try await OverlayExporter.export(clip, video: cachedVideo, style: style) { progress in
                     let percent = Int((progress * 100).rounded(.down))
                     let shouldPublish = lastPercent.withLock { last -> Bool in
                         guard percent != last else { return false }

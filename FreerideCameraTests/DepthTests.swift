@@ -225,6 +225,90 @@ final class DepthTests: XCTestCase {
         #endif
     }
 
+    /// For a real iPhone: 4K60 HDR & 1080p60 export wall-clock speed across overlay, 3D, and side-by-side modes.
+    func testExportSpeed() async throws {
+        #if targetEnvironment(simulator)
+        throw XCTSkip("only means something on an iPhone")
+        #else
+        try? Clip.create(at: Date(timeIntervalSince1970: 7000)).delete()
+        let clip = try Clip.create(at: Date(timeIntervalSince1970: 7000))
+        defer { try? clip.delete() }
+        var timeline = RideTimeline()
+        var sample = try HUDTests.sample()
+        for i in 0..<60 {
+            sample.heading = (338 + i) % 360
+            timeline.record(sample, at: Double(i) / 15.0)
+        }
+        try JSONEncoder().encode(timeline).write(to: clip.timelineFile)
+
+        // Generate a realistic 4-second 4K 60fps (240 frames) 10-bit HLG HDR turned portrait clip.
+        let writer = try AVAssetWriter(outputURL: clip.cleanVideo, fileType: .mov)
+        let size = CGSize(width: 3840, height: 2160)
+        let input = AVAssetWriterInput(mediaType: .video, outputSettings: VideoRecorder.hevcOutputSettings(
+            size: size, fps: 60, realTime: false, recommended: nil, hdr: true))
+        input.transform = CGAffineTransform(a: 0, b: 1, c: -1, d: 0, tx: size.height, ty: 0)
+        let adaptor = AVAssetWriterInputPixelBufferAdaptor(assetWriterInput: input, sourcePixelBufferAttributes: [
+            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange,
+            kCVPixelBufferWidthKey as String: Int(size.width),
+            kCVPixelBufferHeightKey as String: Int(size.height),
+            kCVPixelBufferIOSurfacePropertiesKey as String: [:],
+        ])
+        writer.add(input)
+        XCTAssertTrue(writer.startWriting())
+        writer.startSession(atSourceTime: .zero)
+        var made: CVPixelBuffer?
+        CVPixelBufferCreate(nil, Int(size.width), Int(size.height), kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange,
+                            [kCVPixelBufferIOSurfacePropertiesKey: [:]] as CFDictionary, &made)
+        let buf = try XCTUnwrap(made)
+        CVPixelBufferLockBaseAddress(buf, [])
+        let yBase = CVPixelBufferGetBaseAddressOfPlane(buf, 0)!.assumingMemoryBound(to: UInt16.self)
+        let yRow = CVPixelBufferGetBytesPerRowOfPlane(buf, 0) / 2
+        for y in 0..<Int(size.height) {
+            for x in 0..<Int(size.width) {
+                let v = UInt16(300 + ((x / 32 + y / 32) % 2) * 260) << 6
+                yBase[y * yRow + x] = v
+            }
+        }
+        let uvBase = CVPixelBufferGetBaseAddressOfPlane(buf, 1)!.assumingMemoryBound(to: UInt16.self)
+        let uvCount = (CVPixelBufferGetBytesPerRowOfPlane(buf, 1) / 2) * (Int(size.height) / 2)
+        uvBase.update(repeating: UInt16(512) << 6, count: uvCount)
+        CVPixelBufferUnlockBaseAddress(buf, [])
+        CVBufferSetAttachment(buf, kCVImageBufferColorPrimariesKey, kCVImageBufferColorPrimaries_ITU_R_2020, .shouldPropagate)
+        CVBufferSetAttachment(buf, kCVImageBufferTransferFunctionKey, kCVImageBufferTransferFunction_ITU_R_2100_HLG, .shouldPropagate)
+        CVBufferSetAttachment(buf, kCVImageBufferYCbCrMatrixKey, kCVImageBufferYCbCrMatrix_ITU_R_2020, .shouldPropagate)
+
+        for frame in 0..<240 {
+            while !input.isReadyForMoreMediaData { try await Task.sleep(for: .milliseconds(1)) }
+            XCTAssertTrue(adaptor.append(buf, withPresentationTime: CMTime(value: CMTimeValue(frame), timescale: 60)))
+        }
+        input.markAsFinished()
+        await writer.finishWriting()
+        XCTAssertEqual(writer.status, .completed)
+
+        let rideVideo = try await clip.video()
+        let depthURL = DepthMaker.file(clip, rideVideo)
+        try FileManager.default.createDirectory(at: depthURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try DepthFile.write(to: depthURL, width: 280, height: 504, count: 120) { self.picture(280, 504, $0) }
+
+        let modes: [(String, ExportStyle)] = [
+            ("4K60 HDR Overlay", ExportStyle(overlay: true, is3D: false, besideOriginal: false)),
+            ("4K60 HDR 3D+Overlay", ExportStyle(overlay: true, is3D: true, besideOriginal: false)),
+            ("4K60 HDR 3D+Overlay SideBySide", ExportStyle(overlay: true, is3D: true, besideOriginal: true)),
+            ("4K60 HDR 3D only", ExportStyle(overlay: false, is3D: true, besideOriginal: false)),
+        ]
+        for (name, style) in modes {
+            try? FileManager.default.removeItem(at: clip.overlayVideo)
+            let start = Date.now
+            try await OverlayExporter.export(clip, video: rideVideo, style: style)
+            let elapsed = Date.now.timeIntervalSince(start)
+            let bytes = (try? clip.overlayVideo.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+            let mbps = Double(bytes) * 8 / 4.0 / 1_000_000
+            print("EXPORT_SPEED \(name): \(String(format: "%.2f", elapsed)) s for 4.0 s video (\(String(format: "%.1f", 240.0 / elapsed)) fps, \(String(format: "%.1f", mbps)) Mbps)")
+            try? FileManager.default.removeItem(at: clip.overlayVideo)
+        }
+        #endif
+    }
+
     private final class LowestMemory: @unchecked Sendable {
         private let lock = NSLock()
         private var lowest = os_proc_available_memory(), isOn = true

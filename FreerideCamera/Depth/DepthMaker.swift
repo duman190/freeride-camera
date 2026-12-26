@@ -1,3 +1,4 @@
+import Accelerate
 @preconcurrency import AVFoundation
 import CoreML
 
@@ -86,11 +87,13 @@ enum DepthMaker {
         reader.add(output)
 
         let stop = Stop()
+        nonisolated(unsafe) let unsafeReader = reader
+        nonisolated(unsafe) let unsafeOutput = output
         try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { (next: CheckedContinuation<Void, Error>) in
                 DispatchQueue(label: "depth", qos: .userInitiated).async {
                     next.resume(with: Result {
-                        let job = Job(reader: reader, output: output, width: width, height: height, url: url,
+                        let job = Job(reader: unsafeReader, output: unsafeOutput, width: width, height: height, url: url,
                                       expected: max(1, length.seconds * DepthFile.fps), stop: stop, progress: progress)
                         defer { job.end() }
                         try job.run(DepthMaker.model(isUpright: isUpright))
@@ -165,16 +168,43 @@ enum DepthMaker {
             return nil
         }
 
+        private static let byteToFloat16: [Float16] = (0..<256).map { Float16($0) / 255 }
+
         /// Also fills in the picture between this one and the last.
         private func keep(_ depth: [Float]) throws {
-            if let last { try store(depth.indices.map { (last[$0] + depth[$0]) / 2 }) }
+            if let last {
+                var mid = [Float](repeating: 0, count: points)
+                var half: Float = 0.5
+                vDSP_vasm(last, 1, depth, 1, &half, &mid, 1, vDSP_Length(points))
+                try store(mid)
+            }
             try store(depth)
             last = depth
         }
 
         private func store(_ depth: [Float]) throws {
-            let small = depth.map { Float16($0) }
-            if count % 6 == 0 { sample += stride(from: 0, to: points, by: 13).map { small[$0] } }
+            let n = points
+            var small = [Float16](repeating: 0, count: n)
+            depth.withUnsafeBytes { (srcRaw: UnsafeRawBufferPointer) in
+                small.withUnsafeMutableBytes { (dstRaw: UnsafeMutableRawBufferPointer) in
+                    var srcBuf = vImage_Buffer(data: UnsafeMutableRawPointer(mutating: srcRaw.baseAddress!),
+                                               height: 1, width: vImagePixelCount(n), rowBytes: n * 4)
+                    var dstBuf = vImage_Buffer(data: dstRaw.baseAddress!,
+                                               height: 1, width: vImagePixelCount(n), rowBytes: n * 2)
+                    vImageConvert_PlanarFtoPlanar16F(&srcBuf, &dstBuf, 0)
+                }
+            }
+            if count % 6 == 0 {
+                let sampleCount = (n + 12) / 13
+                sample.reserveCapacity(sample.count + sampleCount)
+                small.withUnsafeBufferPointer { buf in
+                    var i = 0
+                    while i < n {
+                        sample.append(buf[i])
+                        i += 13
+                    }
+                }
+            }
             try small.withUnsafeBytes { try rawFile?.write(contentsOf: $0) }
             count += 1
             if count % 5 == 0 { progress(min(0.99, Double(count) / expected)) }
@@ -189,13 +219,28 @@ enum DepthMaker {
             sample.sort()
             let low = Float(sample[sample.count / 100]), high = Float(sample[min(sample.count * 997 / 1000, sample.count - 1)])
             guard low.isFinite, high.isFinite else { throw Failure.model }
-            let scale = 255 / max(high - low, 1e-6)
+            var scale = 255 / max(high - low, 1e-6)
+            var offset = -low * scale + 0.5  // +0.5 for fast truncation rounding via vDSP_vfixu8
+            var minVal: Float = 0, maxVal: Float = 255
             let all = try Data(contentsOf: raw, options: .alwaysMapped)
+            let n = points
+            var floatScratch = [Float](repeating: 0, count: n)
             try DepthFile.write(to: url, width: width, height: height, count: count) { index in
                 try stop.check()
-                return all.withUnsafeBytes { bytes in
-                    let depth = bytes.bindMemory(to: Float16.self)[(index * points)..<((index + 1) * points)]
-                    return depth.map { UInt8(min(max((Float($0) - low) * scale, 0), 255).rounded()) }
+                return all.withUnsafeBytes { (bytes: UnsafeRawBufferPointer) -> [UInt8] in
+                    let srcPtr = bytes.baseAddress!.advanced(by: index * n * 2)
+                    floatScratch.withUnsafeMutableBytes { (dstRaw: UnsafeMutableRawBufferPointer) in
+                        var srcBuf = vImage_Buffer(data: UnsafeMutableRawPointer(mutating: srcPtr),
+                                                   height: 1, width: vImagePixelCount(n), rowBytes: n * 2)
+                        var dstBuf = vImage_Buffer(data: dstRaw.baseAddress!,
+                                                   height: 1, width: vImagePixelCount(n), rowBytes: n * 4)
+                        vImageConvert_Planar16FtoPlanarF(&srcBuf, &dstBuf, 0)
+                    }
+                    vDSP_vsmsa(floatScratch, 1, &scale, &offset, &floatScratch, 1, vDSP_Length(n))
+                    vDSP_vclip(floatScratch, 1, &minVal, &maxVal, &floatScratch, 1, vDSP_Length(n))
+                    var out = [UInt8](repeating: 0, count: n)
+                    vDSP_vfixu8(floatScratch, 1, &out, 1, vDSP_Length(n))
+                    return out
                 }
             }
             progress(1)
@@ -290,14 +335,21 @@ enum DepthMaker {
             try stop.check()
             var scale: Float = 1, shift: Float = 0
             if !window.isFirst { (scale, shift) = fit([depth(result, 0), depth(result, 1)], to: anchors) }
+            var zero: Float = 0
             func aligned(_ slot: Int) -> [Float] {
                 var depth = self.depth(result, slot)
-                if !window.isFirst { for i in depth.indices { depth[i] = max(0, depth[i] * scale + shift) } }
+                if !window.isFirst {
+                    vDSP_vsmsa(depth, 1, &scale, &shift, &depth, 1, vDSP_Length(points))
+                    vDSP_vthr(depth, 1, &zero, &depth, 1, vDSP_Length(points))
+                }
                 return depth
             }
+            var blended = [Float](repeating: 0, count: points)
             for (index, old) in waiting.enumerated() {
-                let new = aligned(overlap - blend + index), k = Float(index) / Float(blend - 1)
-                try keep(old.indices.map { (i: Int) -> Float in old[i] * (1 - k) + new[i] * k })
+                let new = aligned(overlap - blend + index)
+                var k = Float(index) / Float(blend - 1)
+                vDSP_vintb(old, 1, new, 1, &k, &blended, 1, vDSP_Length(points))
+                try keep(blended)
             }
             anchors = [anchors.first ?? aligned(0), aligned(12)]
             waiting = []
@@ -310,22 +362,53 @@ enum DepthMaker {
         private func fill(_ target: UnsafeMutablePointer<Float16>, from picture: CVPixelBuffer) {
             CVPixelBufferLockBaseAddress(picture, .readOnly)
             defer { CVPixelBufferUnlockBaseAddress(picture, .readOnly) }
-            let row = CVPixelBufferGetBytesPerRow(picture), from = CVPixelBufferGetBaseAddress(picture)!.assumingMemoryBound(to: UInt8.self)
-            for color in 0..<3 {
-                for y in 0..<height {
-                    let line = from + y * row + 2 - color, to = target + color * points + y * width  // BGRA to RGB
-                    for x in 0..<width { to[x] = Float16(line[x * 4]) / 255 }
+            let row = CVPixelBufferGetBytesPerRow(picture)
+            let from = CVPixelBufferGetBaseAddress(picture)!.assumingMemoryBound(to: UInt8.self)
+            let dstR = target
+            let dstG = target + points
+            let dstB = target + 2 * points
+            let w = width, h = height
+            // Single pass over BGRA pixels using precomputed Float16 LUT (3x less memory reads, zero divisions).
+            Self.byteToFloat16.withUnsafeBufferPointer { lutBuf in
+                let lut = lutBuf.baseAddress!
+                for y in 0..<h {
+                    let srcRow = from + y * row
+                    let dstOff = y * w
+                    for x in 0..<w {
+                        let px = srcRow + x * 4
+                        dstB[dstOff + x] = lut[Int(px[0])]
+                        dstG[dstOff + x] = lut[Int(px[1])]
+                        dstR[dstOff + x] = lut[Int(px[2])]
+                    }
                 }
             }
         }
 
         private func depth(_ result: MLMultiArray, _ slot: Int) -> [Float] {
             let strides = result.strides.map(\.intValue)
-            return result.withUnsafeBytes { bytes in
+            let n = points, w = width, h = height
+            return result.withUnsafeBytes { (bytes: UnsafeRawBufferPointer) in
                 let from = bytes.bindMemory(to: Float16.self).baseAddress! + slot * strides[0]
-                return [Float](unsafeUninitializedCapacity: points) { depth, made in
-                    for y in 0..<height { for x in 0..<width { depth[y * width + x] = Float(from[y * strides[2] + x * strides[3]]) } }
-                    made = points
+                if strides[2] == w && strides[3] == 1 {
+                    var out = [Float](repeating: 0, count: n)
+                    out.withUnsafeMutableBytes { (dstRaw: UnsafeMutableRawBufferPointer) in
+                        var srcBuf = vImage_Buffer(data: UnsafeMutableRawPointer(mutating: from),
+                                                   height: 1, width: vImagePixelCount(n), rowBytes: n * 2)
+                        var dstBuf = vImage_Buffer(data: dstRaw.baseAddress!,
+                                                   height: 1, width: vImagePixelCount(n), rowBytes: n * 4)
+                        vImageConvert_Planar16FtoPlanarF(&srcBuf, &dstBuf, 0)
+                    }
+                    return out
+                }
+                return [Float](unsafeUninitializedCapacity: n) { depth, made in
+                    let dst = depth.baseAddress!
+                    let s2 = strides[2], s3 = strides[3]
+                    for y in 0..<h {
+                        let dstRow = dst + y * w
+                        let srcRow = from + y * s2
+                        for x in 0..<w { dstRow[x] = Float(srcRow[x * s3]) }
+                    }
+                    made = n
                 }
             }
         }
@@ -333,10 +416,18 @@ enum DepthMaker {
         /// The scale and shift that bring `depth` closest to `target`.
         private func fit(_ depth: [[Float]], to target: [[Float]]) -> (Float, Float) {
             var n = 0.0, sx = 0.0, sy = 0.0, sxx = 0.0, sxy = 0.0
+            let count = points
             for (a, b) in zip(depth, target) {
-                for i in stride(from: 0, to: points, by: 3) {
-                    let x = Double(a[i]), y = Double(b[i])
-                    n += 1; sx += x; sy += y; sxx += x * x; sxy += x * y
+                a.withUnsafeBufferPointer { aBuf in
+                    b.withUnsafeBufferPointer { bBuf in
+                        let pa = aBuf.baseAddress!, pb = bBuf.baseAddress!
+                        var i = 0
+                        while i < count {
+                            let x = Double(pa[i]), y = Double(pb[i])
+                            n += 1; sx += x; sy += y; sxx += x * x; sxy += x * y
+                            i += 3
+                        }
+                    }
                 }
             }
             let d = n * sxx - sx * sx

@@ -33,30 +33,69 @@ struct DepthFile: Sendable {
     func picture(_ index: Int) throws -> [UInt8] {
         let from = start + (index > 0 ? header.ends[index - 1] : 0), to = start + header.ends[index]
         var points = [UInt8](try (Data(data[from..<to]) as NSData).decompressed(using: .lzfse) as Data)
-        guard points.count == width * height else { throw CocoaError(.fileReadCorruptFile) }
-        points.withUnsafeMutableBufferPointer { points in
-            for i in points.indices where i % width != 0 { points[i] &+= points[i - 1] }
+        let w = width, h = height
+        guard points.count == w * h else { throw CocoaError(.fileReadCorruptFile) }
+        points.withUnsafeMutableBufferPointer { buf in
+            let p = buf.baseAddress!
+            for r in 0..<h {
+                let row = p + r * w
+                var acc = row[0]
+                for c in 1..<w {
+                    acc &+= row[c]
+                    row[c] = acc
+                }
+            }
         }
         return points
     }
 
-    /// `picture` is asked for every picture in turn.
+    /// `picture` is asked for every picture in turn. Compresses frames in parallel batches across CPU cores.
     static func write(to url: URL, width: Int, height: Int, count: Int, picture: (Int) throws -> [UInt8]) throws {
         let body = url.appendingPathExtension("body"), whole = url.appendingPathExtension("part")
         defer { for file in [body, whole] { try? FileManager.default.removeItem(at: file) } }
         try Data().write(to: body)
         var ends: [Int] = []
+        ends.reserveCapacity(count)
         let output = try FileHandle(forWritingTo: body)
-        for index in 0..<count {
-            try autoreleasepool {
-                var points = try picture(index)
-                points.withUnsafeMutableBufferPointer { points in
-                    for i in points.indices.reversed() where i % width != 0 { points[i] &-= points[i - 1] }
+        let batchSize = 16
+        var cursor = 0
+        while cursor < count {
+            let end = min(count, cursor + batchSize)
+            let n = end - cursor
+            var rawFrames: [[UInt8]] = []
+            rawFrames.reserveCapacity(n)
+            for idx in cursor..<end {
+                rawFrames.append(try picture(idx))
+            }
+            var compressed = Array<Result<Data, Error>>(repeating: .failure(CocoaError(.fileWriteUnknown)), count: n)
+            compressed.withUnsafeMutableBufferPointer { results in
+                DispatchQueue.concurrentPerform(iterations: n) { i in
+                    results[i] = Result {
+                        try autoreleasepool {
+                            var points = rawFrames[i]
+                            points.withUnsafeMutableBufferPointer { buf in
+                                let p = buf.baseAddress!
+                                for r in 0..<height {
+                                    let row = p + r * width
+                                    var prev = row[0]
+                                    for c in 1..<width {
+                                        let cur = row[c]
+                                        row[c] = cur &- prev
+                                        prev = cur
+                                    }
+                                }
+                            }
+                            return try (Data(points) as NSData).compressed(using: .lzfse) as Data
+                        }
+                    }
                 }
-                let packed = try (Data(points) as NSData).compressed(using: .lzfse) as Data
+            }
+            for item in compressed {
+                let packed = try item.get()
                 try output.write(contentsOf: packed)
                 ends.append((ends.last ?? 0) + packed.count)
             }
+            cursor = end
         }
         try output.close()
         let header = try JSONEncoder().encode(Header(width: width, height: height, ends: ends))

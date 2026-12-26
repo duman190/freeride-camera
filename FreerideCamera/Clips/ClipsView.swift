@@ -324,7 +324,7 @@ private struct ClipPlayer: View {
             }
         }
         .task(id: is3D) { await makeDepth() }
-        .task(id: is3D && depthFile != nil) { await showDepth() }
+        .task(id: is3D && depthFile != nil && !isExporting) { await showDepth() }
         .navigationTitle(clip.title)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar(.hidden, for: .tabBar)  // its place is needed for the buttons
@@ -356,7 +356,12 @@ private struct ClipPlayer: View {
         }
         .deleteConfirmation($pendingDelete, onDelete: deleted)
         .onChange(of: isExporting) { _, isExporting in
-            if !isExporting, model.message == nil { message = "The exported video is in Photos." }
+            if isExporting {
+                // Pause live playback so AVPlayer's 3D shader & decoder don't contend with OverlayExporter on the GPU.
+                player.pause()
+            } else if model.message == nil {
+                message = "The exported video is in Photos."
+            }
         }
     }
 
@@ -373,13 +378,13 @@ private struct ClipPlayer: View {
             Text(isFirst ? "Exporting \(Int(model.exportProgress * 100))%" : "Waiting…").monospacedDigit().fixedSize()
         } else {
             Menu("Export") {
-                Button("Export as shown", systemImage: "square.and.arrow.up") { model.export(clip, style) }
+                Button("Export as shown", systemImage: "square.and.arrow.up") { model.export(clip, style, video: video) }
                     .disabled(hasNothingToExport)
                 Button(isWide ? "Before and after, over and under" : "Before and after, side by side",
                        systemImage: isWide ? "rectangle.split.1x2" : "rectangle.split.2x1") {
                     var both = style
                     both.besideOriginal = true
-                    model.export(clip, both)
+                    model.export(clip, both, video: video)
                 }
                 .disabled(hasNothingToExport)
             }
@@ -440,6 +445,17 @@ private struct ClipPlayer: View {
     /// Works out the depth, once for each video.
     private func makeDepth() async {
         guard let video, played != nil, is3D, depthFile == nil else { return depthProgress = nil }
+        // Fast path: already cached from an earlier view—load immediately without pausing playback or flashing progress.
+        if DepthMaker.isReady(clip, video) {
+            let clip = clip
+            if let ready = try? await Task.detached(priority: .userInitiated, operation: {
+                try DepthFile(DepthMaker.file(clip, video))
+            }).value {
+                guard !Task.isCancelled else { return }
+                depthFile = ready
+                return
+            }
+        }
         depthProgress = 0
         depthTimeLeft = TimeLeft()
         player.pause()
@@ -462,7 +478,7 @@ private struct ClipPlayer: View {
     }
 
     private func showDepth() async {
-        guard is3D, let depthFile, let played else { player.currentItem?.videoComposition = nil; return }
+        guard is3D, !isExporting, let depthFile, let played else { player.currentItem?.videoComposition = nil; return }
         let view = try? await Depth3DView.composition(for: played, depth: depthFile, shortSide: 1080)
         if !Task.isCancelled { player.currentItem?.videoComposition = view }
     }
