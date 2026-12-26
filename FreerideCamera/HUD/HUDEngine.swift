@@ -253,6 +253,9 @@ final class HUDCompositor: @unchecked Sendable {
             compute.endEncoding()
         }
 
+        // The cache may reuse these for another frame as soon as they are released, so hold them until the GPU is done.
+        let inUse = [srcYRef, srcUVRef, dstYRef, dstUVRef]
+        commandBuffer.addCompletedHandler { _ in withExtendedLifetime(inUse) {} }
         return commandBuffer
     }
 

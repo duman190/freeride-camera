@@ -166,7 +166,8 @@ final class Resort: Decodable, Sendable {
                 continue
             }
             let d2 = Geometry.distanceSquared(from: point, to: line.points)
-            if d2 <= bestDistSq {
+            // On a stretch shared by two runs, the first one listed wins.
+            if d2 < bestDistSq || (bestLine == nil && d2 == bestDistSq) {
                 bestDistSq = d2
                 bestLine = line
             } else if bestLine == nil, containingArea == nil, line.isArea, Geometry.contains(line.points, point) {

@@ -388,3 +388,167 @@ final class RideTests: XCTestCase {
         XCTAssertEqual(mergedComp[AVVideoAverageBitRateKey] as? Int, 47_848_568)
     }
 }
+
+final class HistoryTests: XCTestCase {
+    private let start = Date(timeIntervalSince1970: 1_798_300_000)
+
+    private func fix(_ second: Int, _ altitude: Double, _ speed: Double, _ trail: String? = "Hell's Delight", resort: String = "Kirkwood") -> DescentDetector.Fix {
+        .init(time: start.addingTimeInterval(Double(second)), resort: resort, trail: trail, altitude: altitude, speed: speed)
+    }
+
+    private func run(_ fixes: [DescentDetector.Fix]) -> [Descent] {
+        var detector = DescentDetector()
+        return fixes.compactMap { detector.add($0) } + [detector.finish()].compactMap { $0 }
+    }
+
+    func testLiftsAndWaitingAreLeftOut() throws {
+        var fixes: [DescentDetector.Fix] = [], second = 0
+        func go(_ seconds: Int, _ change: Double, _ speed: Double, _ trail: String?) {
+            for _ in 0..<seconds {
+                second += 1
+                fixes.append(fix(second, (fixes.last?.altitude ?? 2800) + change, speed, trail))
+            }
+        }
+        for _ in 0..<2 {
+            go(60, -5, 15, "Hell's Delight")  // 300 m down
+            go(120, 0, 0.2, nil)              // lift line
+            go(150, 2, 5, "Zachary")          // 300 m up, under a chair
+            go(30, 0, 0, nil)                 // strapping in
+        }
+        let rides = run(fixes)
+        XCTAssertEqual(rides.count, 2)
+        let stats = RideStats(rides)
+        XCTAssertEqual(stats.verticalFeet, 600 * 3.28084, accuracy: 60)
+        XCTAssertEqual(stats.averageMPH, 15 * 2.236936, accuracy: 0.5, "standing and lifts don't count")
+        XCTAssertEqual(stats.maxMPH, 15 * 2.236936, accuracy: 0.1)
+        XCTAssertEqual(stats.days, 1)
+        XCTAssertFalse(rides.flatMap(\.pieces).contains { $0.trail == "Zachary" })
+    }
+
+    func testGPSNoiseAddsNothing() {
+        let still = (0..<600).map { fix($0, 2800 + ($0 % 2 == 0 ? 4 : -4), 0.3) }
+        XCTAssertTrue(run(still).isEmpty)
+        var spike = (0..<40).map { fix($0, 2800 - Double($0) * 5, 12) }
+        spike[20].speed = 60
+        XCTAssertEqual(RideStats(run(spike)).maxMPH, 12 * 2.236936, accuracy: 0.1, "one spike sets no record")
+    }
+
+    func testTrailsAreSplitAndCrossingsIgnored() {
+        let trails = Array(repeating: "Upper", count: 30) + ["Crossing", "Crossing"] + Array(repeating: "Upper", count: 10) + Array(repeating: "Lower", count: 30)
+        let rides = run(trails.enumerated().map { fix($0.offset, 2800 - Double($0.offset) * 4, $0.element == "Lower" ? 20 : 10, $0.element) })
+        XCTAssertEqual(rides.count, 1)
+        XCTAssertEqual(rides[0].pieces.map(\.trail), ["Upper", "Lower"])
+        XCTAssertEqual(RideStats(rides, trail: "Lower").averageMPH, 20 * 2.236936, accuracy: 0.1)
+        XCTAssertEqual(rides[0].pieces.reduce(0) { $0 + $1.vertical }, Double(trails.count - 1) * 4, accuracy: 0.01)
+    }
+
+    func testAnotherResortOrLostSignalEndsTheRun() {
+        let first = (0..<20).map { fix($0, 2800 - Double($0) * 4, 10) }
+        XCTAssertEqual(run(first + (20..<40).map { fix($0, 2800 - Double($0) * 4, 10, "Gunbarrel", resort: "Heavenly") }).map(\.resort), ["Kirkwood", "Heavenly"])
+        XCTAssertEqual(run(first + (200..<220).map { fix($0, 2800 - Double($0) * 4, 10) }).count, 2)
+    }
+
+    @MainActor func testHistorySurvivesRelaunchAndDeletes() async throws {
+        let folder = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let history = RideHistory(folder: folder)
+        // The first fixes come in before the files are read.
+        for second in 0..<20 { history.add(fix(second, 2800 - Double(second) * 5, 12)) }
+        await history.load()
+        for second in 20..<60 { history.add(fix(second, 2800 - Double(second) * 5, 12)) }
+        // Not finished, as after a crash.
+        let crashed = RideHistory(folder: folder)
+        await crashed.load()
+        XCTAssertEqual(crashed.descents.count, 1)
+        XCTAssertGreaterThan(crashed.descents[0].stats.verticalFeet, 600)
+
+        history.finish()
+        let relaunched = RideHistory(folder: folder)
+        await relaunched.load()
+        XCTAssertEqual(relaunched.descents.map(\.id), history.descents.map(\.id))
+        XCTAssertEqual(relaunched.descents[0].stats.verticalFeet, 295 * 3.28084, accuracy: 0.1)
+
+        relaunched.delete(relaunched.descents)
+        let empty = RideHistory(folder: folder)
+        await empty.load()
+        XCTAssertTrue(empty.descents.isEmpty)
+    }
+}
+
+final class ExportTests: XCTestCase {
+    /// Starting a recording or leaving the app stops an export at any point. It has to end without a crash,
+    /// leave nothing half done, and work the next time.
+    func testStoppedExportEndsAndCanBeRepeated() async throws {
+        let size = CGSize(width: 1080, height: 1920)
+        try? Clip.create(at: Date(timeIntervalSince1970: 1000)).delete()  // left over if an earlier test run crashed
+        let clip = try Clip.create(at: Date(timeIntervalSince1970: 1000))
+        defer { try? clip.delete() }
+        let recorder = try RideRecorder(clip: clip, size: size, fps: 30, withOverlay: false, audioSettings: [
+            AVFormatIDKey: kAudioFormatMPEG4AAC, AVSampleRateKey: 44100, AVNumberOfChannelsKey: 1,
+        ], location: nil, compositor: HUDCompositor())
+        let hud = HUDRenderer(size: size).render(try HUDTests.sample())
+        let snow = try RecorderTests.snow()
+        for frame in 0..<150 {
+            recorder.append(snow, at: CMTime(value: CMTimeValue(frame), timescale: 30), hud: hud)
+            recorder.append(audio: try Self.tone(at: frame))
+            try await Task.sleep(for: .milliseconds(8))
+        }
+        _ = try await withCheckedThrowingContinuation { next in recorder.finish { next.resume(with: $0) } }
+
+        for delay in [0, 2, 10, 30, 60, 100, 150, 220] {
+            let ended = expectation(description: "stopped after \(delay) ms")
+            let export = Task {
+                try? await OverlayExporter.export(clip)
+                ended.fulfill()
+            }
+            try await Task.sleep(for: .milliseconds(delay))
+            export.cancel()
+            await fulfillment(of: [ended], timeout: 5)
+            let left = try FileManager.default.contentsOfDirectory(atPath: clip.folder.path)
+            XCTAssertFalse(left.contains("Overlay in progress.mov"))
+            try? FileManager.default.removeItem(at: clip.overlayVideo)
+        }
+
+        try await OverlayExporter.export(clip)
+        let clean = AVURLAsset(url: clip.cleanVideo), made = AVURLAsset(url: clip.overlayVideo)
+        let cleanFrames = try await Self.samples(.video, in: clean), madeFrames = try await Self.samples(.video, in: made)
+        XCTAssertGreaterThan(cleanFrames.count, 30)
+        XCTAssertEqual(madeFrames, cleanFrames, "every frame, at its own time")
+        let cleanAudio = try await Self.samples(.audio, in: clean), madeAudio = try await Self.samples(.audio, in: made)
+        XCTAssertGreaterThan(cleanAudio.count, 50)
+        print("SOUND", cleanAudio.count, madeAudio.count, cleanAudio.prefix(3), madeAudio.prefix(3), cleanAudio.suffix(2), madeAudio.suffix(2))
+        XCTAssertEqual(madeAudio, cleanAudio, "all of the sound, in step")
+    }
+
+    private static func samples(_ type: AVMediaType, in asset: AVURLAsset) async throws -> [Double] {
+        let track = try await asset.loadTracks(withMediaType: type)[0]
+        let reader = try AVAssetReader(asset: asset)
+        let output = AVAssetReaderTrackOutput(track: track, outputSettings: nil)
+        reader.add(output)
+        reader.startReading()
+        var times: [Double] = []
+        while let sample = output.copyNextSampleBuffer() {
+            // Sound comes in chunks of any length, so list the packets inside.
+            let start = CMSampleBufferGetPresentationTimeStamp(sample).seconds, length = CMSampleBufferGetDuration(sample).seconds
+            let count = CMSampleBufferGetNumSamples(sample)
+            for index in 0..<count { times.append(((start + length * Double(index) / Double(count)) * 600).rounded()) }
+        }
+        return times.sorted()
+    }
+
+    /// A thirtieth of a second of sound.
+    private static func tone(at frame: Int) throws -> CMSampleBuffer {
+        let format = try XCTUnwrap(AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 44100, channels: 1, interleaved: true))
+        let count = 1470
+        var block: CMBlockBuffer?
+        CMBlockBufferCreateWithMemoryBlock(allocator: nil, memoryBlock: nil, blockLength: count * 2, blockAllocator: nil,
+                                           customBlockSource: nil, offsetToData: 0, dataLength: count * 2, flags: kCMBlockBufferAssureMemoryNowFlag, blockBufferOut: &block)
+        let data = (0..<count).map { Int16(8000 * sin(Double($0) * 2 * .pi * 440 / 44100)) }
+        _ = data.withUnsafeBytes { CMBlockBufferReplaceDataBytes(with: $0.baseAddress!, blockBuffer: block!, offsetIntoDestination: 0, dataLength: count * 2) }
+        var sample: CMSampleBuffer?
+        CMAudioSampleBufferCreateReadyWithPacketDescriptions(allocator: nil, dataBuffer: block!, formatDescription: format.formatDescription,
+                                                             sampleCount: count, presentationTimeStamp: CMTime(value: CMTimeValue(frame * count), timescale: 44100),
+                                                             packetDescriptions: nil, sampleBufferOut: &sample)
+        return try XCTUnwrap(sample)
+    }
+}

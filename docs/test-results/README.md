@@ -1,6 +1,6 @@
 # Test results, 2026-12-25
 
-## Unit tests: 24 of 24 passed
+## Unit tests: 32 of 32 passed
 
 iPhone 17 Pro simulator, iOS 26.3.
 
@@ -8,19 +8,27 @@ iPhone 17 Pro simulator, iOS 26.3.
 | --- | --- |
 | AltitudeTests.testEarlyWrongFixesAreNotShown | passed |
 | AltitudeTests.testFollowsAFastDescentAndIgnoresASpike | passed |
+| ExportTests.testStoppedExportEndsAndCanBeRepeated | passed |
 | HUDTests.testCompassRedrawSpeed | passed |
-| HUDTests.testSnowSummaryPicture | passed |
 | HUDTests.testEveryCornerIsReadableOnWhiteSnow | passed |
+| HUDTests.testSnowSummaryPicture | passed |
 | HUDTests.testTilesSitInTheirCorners | passed |
 | HUDTests.testUnknownResortHidesItsCorners | passed |
 | HeadingTests.testCameraDirection | passed |
 | HeadingTests.testCardinals | passed |
 | HeadingTests.testSmoothingCrossesNorth | passed |
+| HistoryTests.testAnotherResortOrLostSignalEndsTheRun | passed |
+| HistoryTests.testGPSNoiseAddsNothing | passed |
+| HistoryTests.testHistorySurvivesRelaunchAndDeletes | passed |
+| HistoryTests.testLiftsAndWaitingAreLeftOut | passed |
+| HistoryTests.testTrailsAreSplitAndCrossingsIgnored | passed |
 | RecorderTests.testHUDIsBurnedIntoTheVideo | passed |
 | RecorderTests.testStoppingWithoutFramesFails | passed |
 | ResortTests.testDetection | passed |
+| ResortTests.testFastParserMatchesJSONDecoder | passed |
 | ResortTests.testHellsDelightIsRecognised | passed |
 | RideTests.testCleanCopyHasNoOverlay | passed |
+| RideTests.testHEVCSettingsMatchNativeIPhoneProfile | passed |
 | RideTests.testOverlayAddedAfterRecording | passed |
 | RideTests.testTimelineLookupAndSaving | passed |
 | RotationTests.testHUDTurnsWithThePhone | passed |
@@ -55,8 +63,24 @@ Bugs it found:
 
 Final run, 4 clips (rear and front, at 4K 30 and 4K 60): no frame gaps and no repeated strip. Both fake GPS rides passed again on the same build.
 
+## After the performance rewrite (commit 279992b)
+
+| Check | Result |
+| --- | --- |
+| Recording on the iPhone, 4K 30 and 60, both cameras | No frame gaps and no repeated strip in 4 clips |
+| Resort and run lookup against the older code, 32,400 points | 18 differed, all on stretches shared by two runs; the older choice is back |
+| GPU overlay drawing against Core Image | No visible difference |
+| Starting a recording while an overlay is being made | **Crashed the app.** The export loop is rewritten; stopping it at 8 different moments and then finishing keeps every frame and all sound |
+
+## History
+
+- Lifts, waiting, GPS noise, speed spikes and crossed trails are covered by `HistoryTests`.
+- Both fake iPhone rides appear in the history under the right resort and trail.
+- Installing the app again over itself kept the history unchanged (simulator).
+
 ## Simulator
 
+- [History with charts, sample data](simulator-history.jpg)
 - [Overlay on real snow: a sunlit slope enlarged from the Hell's Delight photo, and the whole photo](real-snow.jpg)
 - [Overlay on the Hell's Delight photo, sideways, and on near-white snow](simulator-hells-delight.jpg)
 - [Saved ride with the overlay on and off, and a frame of the recorded 4K file](simulator-hide-overlay.jpg)
@@ -68,4 +92,4 @@ Final run, 4 clips (rear and front, at 4K 30 and 4K 60): no frame gaps and no re
 - Long 4K 60 recording, and heat or battery drain in the cold
 - Opening the finished overlay videos from Photos on the iPhone
 - Sideways recording on the iPhone
-- A real day on the mountain
+- History on a real day on the mountain, with real lifts and GPS

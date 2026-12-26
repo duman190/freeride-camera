@@ -32,7 +32,12 @@ struct CameraScreen: View {
         } message: {
             Text(model.message ?? "")
         }
-        .sheet(isPresented: $showsClips, onDismiss: { Task { await model.refreshThumbnail() } }) { ClipsView() }
+        .sheet(isPresented: $showsClips, onDismiss: { Task { await model.refreshThumbnail() } }) {
+            TabView {
+                Tab("Rides", systemImage: "video") { ClipsView { showsClips = false } }
+                Tab("History", systemImage: "chart.bar.xaxis") { HistoryView(history: model.tracker.history) { showsClips = false } }
+            }
+        }
         .task { await model.refreshThumbnail() }
     }
 }
@@ -91,7 +96,7 @@ private struct ShutterRow: View {
                 .overlay { if model.isSaving { ProgressView() } }
             }
             .disabled(model.isSaving || model.isRecording)
-            .accessibilityLabel("Rides")
+            .accessibilityLabel("Rides and history")
             .frame(width: 104, alignment: .leading)
 
             Spacer()

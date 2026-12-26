@@ -61,8 +61,6 @@ enum OverlayExporter {
         private let renderer: HUDRenderer
         private let compositor = HUDCompositor()
         private let cancelled = OSAllocatedUnfairLock(initialState: false)
-        private let inFlightSlots = DispatchSemaphore(value: 3)
-        private let dataAvailable = DispatchSemaphore(value: 0)
 
         init(asset: AVURLAsset, videoTrack: AVAssetTrack, audioTrack: AVAssetTrack?,
              audioFormatHint: CMFormatDescription?, naturalSize: CGSize, preferredTransform: CGAffineTransform,
@@ -123,151 +121,114 @@ enum OverlayExporter {
             audioInput = audioIn
         }
 
-        func cancel() {
-            cancelled.withLock { $0 = true }
-            reader.cancelReading()
-            writer.cancelWriting()
-            for _ in 0..<4 {
-                inFlightSlots.signal()
-                dataAvailable.signal()
+        /// Only raises a flag: the reader and writer may be in use on other threads, and calling them in the wrong
+        /// state crashes. Both loops look at it between frames.
+        func cancel() { cancelled.withLock { $0 = true } }
+
+        func run() async throws {
+            try checkCancelled()
+            guard writer.startWriting() else { throw writer.error ?? VideoRecorder.Failure.cannotWrite }
+            guard reader.startReading() else {
+                writer.cancelWriting()
+                throw reader.error ?? VideoRecorder.Failure.cannotWrite
+            }
+            writer.startSession(atSourceTime: .zero)
+            do {
+                // Side by side, because the writer waits for both to keep them interleaved.
+                async let video: Void = onOwnQueue("overlay.export.video") { try self.copyVideo() }
+                async let audio: Void = onOwnQueue("overlay.export.audio") { try self.copyAudio() }
+                _ = try await (video, audio)
+                try checkCancelled()
+                guard reader.status != .failed else { throw reader.error ?? VideoRecorder.Failure.cannotWrite }
+            } catch {
+                // Both loops have ended by now, so nothing else touches the reader or writer.
+                reader.cancelReading()
+                writer.cancelWriting()
+                throw error
+            }
+            await writer.finishWriting()
+            guard writer.status == .completed else { throw writer.error ?? VideoRecorder.Failure.cannotWrite }
+        }
+
+        private func onOwnQueue(_ label: String, _ work: @escaping @Sendable () throws -> Void) async throws {
+            try await withCheckedThrowingContinuation { continuation in
+                DispatchQueue(label: label, qos: .userInitiated).async {
+                    let result = Result(catching: work)
+                    if case .failure = result { self.cancel() }  // the other loop would wait forever
+                    continuation.resume(with: result)
+                }
             }
         }
 
-        func run() async throws {
-            guard reader.startReading(), writer.startWriting() else {
-                reader.cancelReading()
-                writer.cancelWriting()
-                throw reader.error ?? writer.error ?? VideoRecorder.Failure.cannotWrite
+        private func checkCancelled() throws {
+            if cancelled.withLock({ $0 }) { throw CancellationError() }
+        }
+
+        private func waitUntilReady(_ input: AVAssetWriterInput) throws {
+            while !input.isReadyForMoreMediaData {
+                try checkCancelled()
+                guard writer.status == .writing else { throw writer.error ?? VideoRecorder.Failure.cannotWrite }
+                usleep(1000)
             }
-            writer.startSession(atSourceTime: .zero)
+            try checkCancelled()
+        }
 
-            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-                let group = DispatchGroup()
-                let decodeQueue = DispatchQueue(label: "overlay.export.decode", qos: .userInitiated)
-                let encodeQueue = DispatchQueue(label: "overlay.export.encode", qos: .userInitiated)
+        /// Keeps up to three frames in flight, so decoder, GPU and encoder work at the same time.
+        private func copyVideo() throws {
+            struct Frame {
+                let source: CMSampleBuffer  // stays alive until the GPU has read it
+                let target: CVPixelBuffer
+                let time: CMTime
+                let commands: MTLCommandBuffer?
+            }
+            var frames: [Frame] = []
+            // The GPU may not outlive the buffers it works on.
+            defer { frames.forEach { $0.commands?.waitUntilCompleted() } }
 
-                // Pipeline up to 3 frames in flight so Hardware Decoder, Metal GPU, and Hardware HEVC Encoder overlap.
-                struct PendingFrame: @unchecked Sendable {
-                    let source: CMSampleBuffer  // keeps source CVPixelBuffer alive until Metal finishes reading
-                    let target: CVPixelBuffer
-                    let pts: CMTime
-                    let commandBuffer: MTLCommandBuffer?
+            func writeOldest() throws {
+                let frame = frames[0]
+                frame.commands?.waitUntilCompleted()
+                if let commands = frame.commands, commands.status != .completed {
+                    throw commands.error ?? VideoRecorder.Failure.cannotWrite
                 }
-                let queueLock = OSAllocatedUnfairLock(initialState: (frames: [PendingFrame](), decodeDone: false))
-
-                // Producer: decode + HUD render + non-blocking Metal enqueue.
-                decodeQueue.async { [self] in
-                    while !cancelled.withLock({ $0 }) {
-                        inFlightSlots.wait()
-                        if cancelled.withLock({ $0 }) {
-                            inFlightSlots.signal()
-                            break
-                        }
-                        let produced: PendingFrame? = autoreleasepool {
-                            guard let sample = videoOutput.copyNextSampleBuffer() else { return nil }
-                            guard let srcPixels = CMSampleBufferGetImageBuffer(sample),
-                                  let pool = adaptor.pixelBufferPool else { return nil }
-                            let pts = CMSampleBufferGetPresentationTimeStamp(sample)
-                            var dstPixels: CVPixelBuffer?
-                            CVPixelBufferPoolCreatePixelBuffer(nil, pool, &dstPixels)
-                            guard let dstPixels else { return nil }
-                            let hudFrame = timeline.data(at: pts.seconds).map { renderer.render($0) }
-                            let cmd = compositor.enqueue(hudFrame, over: srcPixels, into: dstPixels)
-                            return PendingFrame(source: sample, target: dstPixels, pts: pts, commandBuffer: cmd)
-                        }
-                        if let frame = produced {
-                            queueLock.withLock { $0.frames.append(frame) }
-                            dataAvailable.signal()
-                        } else {
-                            inFlightSlots.signal()
-                            break
-                        }
-                    }
-                    queueLock.withLock { $0.decodeDone = true }
-                    dataAvailable.signal()
+                try waitUntilReady(videoInput)
+                guard adaptor.append(frame.target, withPresentationTime: frame.time) else {
+                    throw writer.error ?? VideoRecorder.Failure.cannotWrite
                 }
+                frames.removeFirst()
+            }
 
-                // Consumer: wait for GPU completion in strict PTS order and feed AVAssetWriter.
-                group.enter()
-                var videoDone = false
-                videoInput.requestMediaDataWhenReady(on: encodeQueue) { [self] in
-                    while !videoDone, videoInput.isReadyForMoreMediaData {
-                        if cancelled.withLock({ $0 }) {
-                            videoDone = true
-                            videoInput.markAsFinished()
-                            group.leave()
-                            return
-                        }
-                        let next: (frame: PendingFrame?, done: Bool) = queueLock.withLock { state in
-                            if !state.frames.isEmpty {
-                                return (state.frames.removeFirst(), false)
-                            }
-                            return (nil, state.decodeDone)
-                        }
-                        if let frame = next.frame {
-                            frame.commandBuffer?.waitUntilCompleted()
-                            _ = adaptor.append(frame.target, withPresentationTime: frame.pts)
-                            inFlightSlots.signal()
-                        } else if next.done {
-                            videoDone = true
-                            videoInput.markAsFinished()
-                            group.leave()
-                            return
-                        } else {
-                            dataAvailable.wait()
-                        }
-                    }
+            var more = true
+            while more {
+                try checkCancelled()
+                try autoreleasepool {
+                    guard let sample = videoOutput.copyNextSampleBuffer() else { return more = false }
+                    guard let source = CMSampleBufferGetImageBuffer(sample) else { return }  // a marker without a picture
+                    guard let pool = adaptor.pixelBufferPool else { throw VideoRecorder.Failure.cannotWrite }
+                    var target: CVPixelBuffer?
+                    CVPixelBufferPoolCreatePixelBuffer(nil, pool, &target)
+                    guard let target else { throw VideoRecorder.Failure.cannotWrite }
+                    let time = CMSampleBufferGetPresentationTimeStamp(sample)
+                    let hud = timeline.data(at: time.seconds).map { renderer.render($0) }
+                    frames.append(Frame(source: sample, target: target, time: time,
+                                        commands: compositor.enqueue(hud, over: source, into: target)))
+                    if frames.count >= 3 { try writeOldest() }
                 }
+            }
+            while !frames.isEmpty { try writeOldest() }
+            videoInput.markAsFinished()
+        }
 
-                if audioOutput != nil, audioInput != nil {
-                    let audioQueue = DispatchQueue(label: "overlay.export.audio", qos: .userInitiated)
-                    group.enter()
-                    var audioDone = false
-                    audioInput?.requestMediaDataWhenReady(on: audioQueue) { [self] in
-                        guard let audioOutput = self.audioOutput, let audioInput = self.audioInput else { return }
-                        while !audioDone, audioInput.isReadyForMoreMediaData {
-                            if cancelled.withLock({ $0 }) {
-                                audioDone = true
-                                audioInput.markAsFinished()
-                                group.leave()
-                                return
-                            }
-                            let finished: Bool = autoreleasepool {
-                                guard let sample = audioOutput.copyNextSampleBuffer() else { return true }
-                                _ = audioInput.append(sample)
-                                return false
-                            }
-                            if finished {
-                                audioDone = true
-                                audioInput.markAsFinished()
-                                group.leave()
-                                return
-                            }
-                        }
-                    }
+        private func copyAudio() throws {
+            guard let audioOutput, let audioInput else { return }
+            while true {
+                try waitUntilReady(audioInput)
+                let copied = try autoreleasepool {
+                    guard let sample = audioOutput.copyNextSampleBuffer() else { return false }
+                    guard audioInput.append(sample) else { throw writer.error ?? VideoRecorder.Failure.cannotWrite }
+                    return true
                 }
-
-                group.notify(queue: encodeQueue) { [self] in
-                    // Release any waiting producer slot if cancelled early.
-                    for _ in 0..<4 { inFlightSlots.signal() }
-                    if cancelled.withLock({ $0 }) {
-                        writer.cancelWriting()
-                        continuation.resume(throwing: CancellationError())
-                        return
-                    }
-                    if reader.status == .failed {
-                        writer.cancelWriting()
-                        continuation.resume(throwing: reader.error ?? VideoRecorder.Failure.cannotWrite)
-                        return
-                    }
-                    writer.finishWriting { [self] in
-                        if writer.status == .completed {
-                            continuation.resume()
-                        } else {
-                            continuation.resume(throwing: writer.error ?? VideoRecorder.Failure.cannotWrite)
-                        }
-                    }
-                }
+                if !copied { return audioInput.markAsFinished() }
             }
         }
     }

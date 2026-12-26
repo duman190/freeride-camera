@@ -19,6 +19,7 @@ final class RideTracker: NSObject {
         var lastDegrees: Int?
     }
 
+    @ObservationIgnored let history = RideHistory()
     @ObservationIgnored private let hud: HUDEngine
     @ObservationIgnored private let manager = CLLocationManager()
     @ObservationIgnored private let motion = CMMotionManager()
@@ -47,6 +48,7 @@ final class RideTracker: NSObject {
         manager.desiredAccuracy = kCLLocationAccuracyBestForNavigation
         manager.activityType = .otherNavigation
         manager.pausesLocationUpdatesAutomatically = false
+        Task { await history.load() }
         // Load resorts.json off the main thread so cold launch never stalls.
         catalogTask = Task { [weak self] in
             let loaded = await Task.detached(priority: .userInitiated) { ResortCatalog.bundled }.value
@@ -74,6 +76,7 @@ final class RideTracker: NSObject {
         manager.stopUpdatingLocation()
         motion.stopDeviceMotionUpdates()
         staleTimer?.invalidate()
+        history.finish()
     }
 
     // MARK: Location
@@ -91,12 +94,20 @@ final class RideTracker: NSObject {
         data.altitudeFeet = altitude.metres.map { Int(($0 * 3.28084).rounded()) }
 
         if location.horizontalAccuracy < 200 { updateResort(at: location.coordinate) }
+        addToHistory(location)
         let hasMotionHeading = motionState.withLock { $0.smoothedHeading != nil }
         if !hasMotionHeading, location.course >= 0, location.speed > 1 {
             data.heading = Int(location.course.rounded()) % 360
         }
         publish()
         refreshWeatherIfDue(at: location.coordinate)
+    }
+
+    /// Only good fixes inside the resort count, so the drive up the mountain and GPS glitches stay out of the records.
+    private func addToHistory(_ location: CLLocation) {
+        guard let map = data.map, let metres = altitude.metres, location.speed >= 0, location.speedAccuracy <= 3,
+              location.horizontalAccuracy <= 30, map.resort.distanceOutside(map.position) == 0 else { return }
+        history.add(.init(time: location.timestamp, resort: map.resort.name, trail: map.run, altitude: metres, speed: location.speed))
     }
 
     private func updateResort(at coordinate: CLLocationCoordinate2D) {

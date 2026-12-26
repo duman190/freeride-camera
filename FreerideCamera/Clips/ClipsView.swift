@@ -5,7 +5,7 @@ struct ClipsView: View {
     @State private var clips: [Clip] = []
     @State private var loaded = false
     @State private var pendingDelete: Clip?
-    @Environment(\.dismiss) private var dismiss
+    let done: () -> Void
 
     var body: some View {
         NavigationStack {
@@ -33,7 +33,7 @@ struct ClipsView: View {
             }
             .navigationTitle("Rides")
             .navigationBarTitleDisplayMode(.inline)
-            .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } } }
+            .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { done() } } }
             .navigationDestination(for: Clip.self) { clip in
                 ClipPlayer(clip: clip) { Task { clips = await Clip.loadAll() } }
             }
@@ -97,6 +97,7 @@ private struct ClipPlayer: View {
         .background(.black)
         .navigationTitle(clip.title)
         .navigationBarTitleDisplayMode(.inline)
+        .toolbar(.hidden, for: .tabBar)  // its place is needed for the buttons
         .toolbar {
             ToolbarItemGroup(placement: .bottomBar) {
                 Toggle("Overlay", isOn: $showsOverlay)

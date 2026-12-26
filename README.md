@@ -12,6 +12,7 @@ An iPhone camera that draws your ride onto the video: speed, altitude, resort, w
 - **Lenses:** a button for every optical zoom your iPhone has (0.5x, 1x, 2x, 5x on a 15 Pro Max), pinch for anything between, front or rear camera.
 - **Video:** HD or 4K at 30 or 60 fps, portrait or landscape. Music keeps playing. The volume buttons and Camera Control also start and stop recording.
 - **Hide the overlay later:** the version with the overlay goes to Photos. A clean copy stays in the app: tap the thumbnail, open a ride, switch **Overlay** off, or **Save without overlay**. In 4K the phone can only write one video at a time, so the overlay is added right after recording: keep the app open until it finishes. Clean copies take as much space as the video, so delete rides you are done with.
+- **History:** tap the thumbnail, then **History**. Average and top speed, vertical, distance and more, per trail, resort, day and run, with charts. Runs are tracked while the app is open at a resort, recording or not. Lifts and waiting don't count. Reinstalling every 7 days keeps the history; deleting the app erases it. To keep a copy, use the Files app: On My iPhone → FreerideCam → History.
 
 ## Install on your iPhone
 
@@ -47,7 +48,7 @@ Test results are in [docs/test-results](docs/test-results/README.md).
 | Folder | Role |
 | --- | --- |
 | `Camera/` | Capture, lenses, rotation, file writing |
-| `Ride/` | GPS, compass, resort detection, weather |
+| `Ride/` | GPS, compass, resort detection, weather, ride history |
 | `HUD/` | Drawing the overlay, shared by preview, recording and playback |
 | `Clips/` | Saved rides and hiding the overlay |
 
