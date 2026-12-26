@@ -27,14 +27,14 @@ struct CameraScreen: View {
         .onCameraCaptureEvent { event in
             if event.phase == .ended { model.toggleRecording() }
         }
-        .alert("FreerideCam", isPresented: Binding(get: { model.message != nil }, set: { if !$0 { model.message = nil } })) {
+        .alert("FreerideCam", isPresented: Binding(get: { model.message != nil && !showsClips }, set: { if !$0 { model.message = nil } })) {
             Button("OK") {}
         } message: {
             Text(model.message ?? "")
         }
         .sheet(isPresented: $showsClips, onDismiss: { Task { await model.refreshThumbnail() } }) {
             TabView {
-                Tab("Rides", systemImage: "video") { ClipsView { showsClips = false } }
+                Tab("Rides", systemImage: "video") { ClipsView(model: model) { showsClips = false } }
                 Tab("History", systemImage: "chart.bar.xaxis") { HistoryView(history: model.tracker.history) { showsClips = false } }
             }
         }
@@ -170,14 +170,14 @@ private struct StatusOverlays: View {
                     .background(.red, in: .capsule)
                     .accessibilityLabel("Recording time")
             }
-            if model.pendingOverlays > 0, !model.isRecording {
+            if !model.exporting.isEmpty, !model.isRecording {
                 Label("Adding overlay…", systemImage: "wand.and.stars")
                     .font(.system(size: 13, weight: .semibold, design: .rounded))
                     .foregroundStyle(.white)
                     .padding(.horizontal, 10)
                     .padding(.vertical, 5)
                     .background(.black.opacity(0.5), in: .capsule)
-                    .accessibilityHint("Keep the app open. The video then appears in Photos.")
+                    .accessibilityHint("Keep the app open. The video with the overlay then appears in Photos.")
             }
         }
     }

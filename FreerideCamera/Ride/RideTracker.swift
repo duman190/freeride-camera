@@ -37,6 +37,8 @@ final class RideTracker: NSObject {
     @ObservationIgnored private var lastPublished: HUDData?
     @ObservationIgnored private var resort: Resort?
     @ObservationIgnored private var altitude = AltitudeFilter()
+    @ObservationIgnored private var terrain: Terrain?
+    @ObservationIgnored private var slope = SlopeMeter()
     @ObservationIgnored private var weatherDue = Date.distantPast
     @ObservationIgnored private var weatherTask: Task<Void, Never>?
     @ObservationIgnored private var staleTimer: Timer?
@@ -94,6 +96,7 @@ final class RideTracker: NSObject {
         data.altitudeFeet = altitude.metres.map { Int(($0 * 3.28084).rounded()) }
 
         if location.horizontalAccuracy < 200 { updateResort(at: location.coordinate) }
+        updateSlope(location)
         addToHistory(location)
         let hasMotionHeading = motionState.withLock { $0.smoothedHeading != nil }
         if !hasMotionHeading, location.course >= 0, location.speed > 1 {
@@ -103,11 +106,32 @@ final class RideTracker: NSObject {
         refreshWeatherIfDue(at: location.coordinate)
     }
 
+    private func updateSlope(_ location: CLLocation) {
+        guard let map = data.map, location.horizontalAccuracy <= 30 else { return data.slope = nil }
+        #if targetEnvironment(simulator)
+        let accuracy = -1.0
+        #else
+        let accuracy = location.verticalAccuracy
+        #endif
+        data.slope = slope.add(.init(time: location.timestamp, position: map.position, altitude: location.altitude, accuracy: accuracy), on: terrain)
+    }
+
+    private func loadTerrain(of resort: Resort?) {
+        terrain = nil
+        slope = SlopeMeter()
+        guard let resort else { return }
+        Task {
+            let loaded = await Task.detached(priority: .userInitiated) { Terrain.load(resort: resort.name) }.value
+            if resort === self.resort { terrain = loaded }
+        }
+    }
+
     /// Only good fixes inside the resort count, so the drive up the mountain and GPS glitches stay out of the records.
     private func addToHistory(_ location: CLLocation) {
         guard let map = data.map, let metres = altitude.metres, location.speed >= 0, location.speedAccuracy <= 3,
               location.horizontalAccuracy <= 30, map.resort.distanceOutside(map.position) == 0 else { return }
-        history.add(.init(time: location.timestamp, resort: map.resort.name, trail: map.run, altitude: metres, speed: location.speed))
+        history.add(.init(time: location.timestamp, resort: map.resort.name, trail: map.run, altitude: metres, speed: location.speed,
+                          slope: data.slope))
     }
 
     private func updateResort(at coordinate: CLLocationCoordinate2D) {
@@ -115,6 +139,7 @@ final class RideTracker: NSObject {
         let found = catalog.resort(at: coordinate)
         if found !== resort {
             resort = found
+            loadTerrain(of: found)
             data.weather = nil
             weatherTask?.cancel()
             weatherTask = nil
@@ -127,10 +152,12 @@ final class RideTracker: NSObject {
         }
     }
 
-    /// GPS can go quiet on a lift or in a gully. An old speed is wrong, so it goes blank.
+    /// GPS can go quiet on a lift or in a gully. An old speed or slope is wrong, so it goes blank.
     private func dropStaleSpeed() {
-        guard let lastLocation, lastLocation.timestamp.timeIntervalSinceNow < -5, data.speedMPH != nil else { return }
+        guard let lastLocation, lastLocation.timestamp.timeIntervalSinceNow < -5,
+              data.speedMPH != nil || data.slope != nil else { return }
         data.speedMPH = nil
+        data.slope = nil
         publish()
     }
 

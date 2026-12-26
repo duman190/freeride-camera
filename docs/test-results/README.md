@@ -1,6 +1,6 @@
 # Test results, 2026-12-25
 
-## Unit tests: 36 of 36 passed
+## Unit tests: 43 of 43 passed
 
 iPhone 17 Pro simulator, iOS 26.3.
 
@@ -31,11 +31,18 @@ iPhone 17 Pro simulator, iOS 26.3.
 | ResortTests.testDetection | passed |
 | ResortTests.testFastParserMatchesJSONDecoder | passed |
 | ResortTests.testHellsDelightIsRecognised | passed |
-| RideTests.testCleanCopyHasNoOverlay | passed |
 | RideTests.testHEVCSettingsMatchNativeIPhoneProfile | passed |
 | RideTests.testOverlayAddedAfterRecording | passed |
 | RideTests.testTimelineLookupAndSaving | passed |
 | RotationTests.testHUDTurnsWithThePhone | passed |
+| SlopeTests.testEveryResortHasAHeightMap | passed |
+| SlopeTests.testKirkwoodHeightsAndSlopes | passed |
+| SlopeTests.testMeasuredDropCorrectsTheMap | passed |
+| SlopeTests.testShowsTheFallLineAlsoWhenCrossingTheSlope | passed |
+| SwipeSelectionTests.testSwipeFromAPickedItemUnpicksAndStopsAtTheLast | passed |
+| SwipeSelectionTests.testSwipePicksARangeAndLetsGoWhenGoingBack | passed |
+| TrimTests.testOverlayStaysInStepWithATrimmedVideo | passed |
+| TrimTests.testReadsATrimMadeInPhotos | passed |
 | WeatherTests.testDecoding | passed |
 | WeatherTests.testEverySymbolExists | passed |
 | WeatherTests.testForecastWhenLastNightWasDry | passed |
@@ -91,6 +98,27 @@ Selfies at 4K 60 with stabilization: the old way showed the repeated strip in at
 
 The overlay version keeps every frame, the color format and about the same data rate as the original. Overlays took about 10 s for 6 s of 4K 60 on a warm phone.
 
+## Clean videos in Photos
+
+Simulator, with real taps:
+
+| Check | Result |
+| --- | --- |
+| Recording | One clean video in Photos, only the ride data in the app |
+| Export with overlay | A second video in Photos, nothing left behind in the app |
+| Photos access refused | The ride stays in the app, and moves to Photos once access is on |
+| Delete in the app | iOS asks. No keeps the ride, yes removes it from the app and Photos |
+| Delete in Photos | The ride disappears from the app |
+| Trim in Photos, 5.9 s to 3.3 s | The app plays and exports the same 3.3 s, with the overlay in step |
+
+## Slope angle
+
+- Kirkwood heights match the USGS point service within 2 m at five places.
+- Hell's Delight averages about 30°, Funny Bunny under 12°.
+- All 81 resorts have a height map that covers their lifts and runs.
+- Crossing a slope, standing, lifts and bad GPS altitude are covered by `SlopeTests`.
+- [Slope angle and compass strip, sample data](slope-angle.jpg)
+
 ## History
 
 - Lifts, waiting, GPS noise, speed spikes and crossed trails are covered by `HistoryTests`.
@@ -109,6 +137,8 @@ The overlay version keeps every frame, the color format and about the same data 
 ## Not tested yet
 
 - Long 4K 60 recording, and heat or battery drain in the cold
-- Opening the finished overlay videos from Photos on the iPhone
 - Sideways recording on the iPhone
 - History on a real day on the mountain, with real lifts and GPS
+- The slope angle on a real slope
+- Recording into Photos, trimming and exporting on the iPhone with this version
+- Other edits in Photos, such as crops and filters: the app ignores them

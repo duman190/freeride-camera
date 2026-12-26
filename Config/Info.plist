@@ -12,6 +12,10 @@
 	<string>Your location gives the speed, altitude, ski resort, weather and map position drawn on your video.</string>
 	<key>NSPhotoLibraryAddUsageDescription</key>
 	<string>FreerideCam saves your videos to Photos.</string>
+	<key>NSPhotoLibraryUsageDescription</key>
+	<string>FreerideCam keeps your ride videos in Photos, and opens them there to show or add the overlay.</string>
+	<key>PHPhotoLibraryPreventAutomaticLimitedAccessAlert</key>
+	<true/>
 	<key>UIFileSharingEnabled</key>
 	<true/>
 	<key>LSSupportsOpeningDocumentsInPlace</key>

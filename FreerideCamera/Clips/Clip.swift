@@ -2,27 +2,77 @@ import AVFoundation
 import UIKit
 import VideoToolbox
 
-/// A recording kept in the app: the clean video plus the ride data, so the overlay can be shown or hidden later.
-/// Each clip is a folder in Documents, which also makes it visible in the Files app.
+/// One recorded ride: the ride data, kept in the app, and the clean video, kept in Photos. The overlay is drawn from the
+/// data, so it can be shown, hidden or exported at any time. Each clip is a folder in Documents, also visible in Files.
 struct Clip: Identifiable, Hashable, Sendable {
     let folder: URL
     var id: String { folder.lastPathComponent }
     var title: String { id }
 
+    /// Here while recording and until Photos has it. Rides from older versions keep it.
     var cleanVideo: URL { folder.appending(path: "Without overlay.mov") }
-    /// Moves to Photos after recording; stays here only if Photos couldn't take it.
+    /// An export on its way to Photos.
     var overlayVideo: URL { folder.appending(path: "With overlay.mov") }
     var timelineFile: URL { folder.appending(path: "ride.json") }
     /// Hidden cached JPEG thumbnail so the Rides gallery and shutter button open instantly without decoding 4K HEVC.
     var thumbnailFile: URL { folder.appending(path: ".thumbnail.jpg") }
 
-    /// Present until the overlay version has reached Photos.
-    private var pendingMarker: URL { folder.appending(path: ".overlay-pending") }
+    /// The video's place in Photos, and its size in bytes.
+    private struct PhotoLink: Codable {
+        let id: String
+        let size: Int64
+    }
+    private var photoLinkFile: URL { folder.appending(path: ".photo.json") }
+    private var photoLink: PhotoLink? {
+        (try? Data(contentsOf: photoLinkFile)).flatMap { try? JSONDecoder().decode(PhotoLink.self, from: $0) }
+    }
+
+    var hasLocalVideo: Bool { FileManager.default.fileExists(atPath: cleanVideo.path) }
+    /// Set once Photos has the video and the app no longer does.
+    var photoID: String? { hasLocalVideo ? nil : photoLink?.id }
+
+    /// Still has to go to Photos.
     var isPending: Bool {
-        get { FileManager.default.fileExists(atPath: pendingMarker.path) }
-        nonmutating set {
-            if newValue { try? Data().write(to: pendingMarker) } else { try? FileManager.default.removeItem(at: pendingMarker) }
+        get { hasMarker(".overlay-pending") }
+        nonmutating set { setMarker(".overlay-pending", newValue) }
+    }
+    /// The user asked for a version with the overlay. Survives leaving the app.
+    var wantsOverlay: Bool {
+        get { hasMarker(".overlay-wanted") }
+        nonmutating set { setMarker(".overlay-wanted", newValue) }
+    }
+    private func hasMarker(_ name: String) -> Bool { FileManager.default.fileExists(atPath: folder.appending(path: name).path) }
+    private func setMarker(_ name: String, _ on: Bool) {
+        let file = folder.appending(path: name)
+        if on { try? Data().write(to: file) } else { try? FileManager.default.removeItem(at: file) }
+    }
+
+    /// Hands the video over to Photos. If that fails it stays here.
+    func moveToPhotos() async throws {
+        guard hasLocalVideo else { return isPending = false }
+        // Photos had it already when the app was closed at the wrong moment.
+        if let link = photoLink, PhotoLibrary.canRead, !PhotoLibrary.existing([link.id]).isEmpty {
+            try FileManager.default.removeItem(at: cleanVideo)
+            return isPending = false
         }
+        let bytes = Int64((try? cleanVideo.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
+        let linkFile = photoLinkFile
+        do {
+            try await PhotoLibrary.move(cleanVideo, name: title) { id in
+                try? JSONEncoder().encode(PhotoLink(id: id, size: bytes)).write(to: linkFile, options: .atomic)
+            }
+        } catch {
+            try? FileManager.default.removeItem(at: linkFile)
+            throw error
+        }
+        // Without a readable link the ride couldn't find its video again, so then it keeps its own.
+        if let link = photoLink, !PhotoLibrary.existing([link.id]).isEmpty { try? FileManager.default.removeItem(at: cleanVideo) }
+        isPending = false
+    }
+
+    func video() async throws -> RideVideo {
+        if let photoID { return try await PhotoLibrary.video(photoID) }
+        return RideVideo(asset: AVURLAsset(url: cleanVideo))
     }
 
     private static let dateFormatterLock = NSLock()
@@ -54,14 +104,32 @@ struct Clip: Identifiable, Hashable, Sendable {
     static func all() -> [Clip] {
         let folders = (try? FileManager.default.contentsOfDirectory(
             at: .documentsDirectory, includingPropertiesForKeys: nil)) ?? []
-        return folders.map(Clip.init).filter {
-            FileManager.default.fileExists(atPath: $0.cleanVideo.path)
-        }.sorted { $0.id > $1.id }
+        return folders.map(Clip.init).filter { $0.hasLocalVideo || $0.photoID != nil }.sorted { $0.id > $1.id }
     }
 
-    /// Off-main-thread version of `all()` so UI transitions never block on filesystem calls.
+    /// Reads off the main thread, and leaves out rides whose video was deleted from Photos. Their data stays,
+    /// so they come back if the video is recovered there.
     static func loadAll() async -> [Clip] {
-        await Task.detached(priority: .userInitiated) { all() }.value
+        await Task.detached(priority: .userInitiated) {
+            let clips = all()
+            guard PhotoLibrary.canRead else { return clips }
+            let ids = clips.map(\.photoID)
+            let existing = PhotoLibrary.existing(ids.compactMap { $0 })
+            return zip(clips, ids).filter { $1.map(existing.contains) ?? true }.map(\.0)
+        }.value
+    }
+
+    /// Bytes this clip takes on the phone, in the app and in Photos.
+    var size: Int64 {
+        let files = (try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: [.fileSizeKey])) ?? []
+        return files.reduce(photoID == nil ? 0 : photoLink?.size ?? 0) { $0 + Int64((try? $1.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0) }
+    }
+
+    /// Removes rides together with their videos in Photos. Nothing is removed if the user says no to iOS.
+    static func delete(_ clips: [Clip]) async throws {
+        let ids = clips.compactMap(\.photoID)
+        if !ids.isEmpty, PhotoLibrary.canRead { try await PhotoLibrary.delete(ids) }
+        for clip in clips { try? clip.delete() }
     }
 
     func delete() throws {
@@ -77,7 +145,6 @@ struct Clip: Identifiable, Hashable, Sendable {
     func thumbnail() async -> UIImage? {
         if let cached = cachedThumbnail() { return cached }
         let thumbURL = thumbnailFile
-        let videoURL = cleanVideo
         let key = id as NSString
 
         // Fast path: load tiny cached JPEG off the main thread (~0.5 ms).
@@ -91,7 +158,8 @@ struct Clip: Identifiable, Hashable, Sendable {
         }
 
         // Fallback for older clips without a cached JPEG: decode once and save to disk.
-        let generator = AVAssetImageGenerator(asset: AVURLAsset(url: videoURL))
+        guard let video = try? await video().asset else { return nil }
+        let generator = AVAssetImageGenerator(asset: video)
         generator.maximumSize = CGSize(width: 400, height: 400)
         generator.appliesPreferredTrackTransform = true
         guard let cg = try? await generator.image(at: .zero).image else { return nil }

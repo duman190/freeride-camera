@@ -156,13 +156,101 @@ final class ResortTests: XCTestCase {
     }
 }
 
+final class SlopeTests: XCTestCase {
+    /// A plane that drops `east` and `north` metres per metre, 1000 m on each side.
+    private func plane(east: Double, north: Double) throws -> Terrain {
+        var low = Data(), high = Data(), below = [Int](repeating: 0, count: 102)
+        for row in 0..<100 {
+            var line = [0]
+            for column in 0..<100 {
+                line.append(Int(((0 - east * Double(column) * 10 - north * Double(row) * 10) * 10).rounded()))
+                let difference = line[column + 1] - line[column] - below[column + 1] + below[column]
+                let code = difference >= 0 ? difference * 2 : -difference * 2 - 1
+                low.append(UInt8(code & 255))
+                high.append(UInt8(code >> 8))
+            }
+            below = line
+        }
+        var file = Data("TER1".utf8)
+        for value in [Float(10), -500, -500] { withUnsafeBytes(of: value.bitPattern.littleEndian) { file.append(contentsOf: $0) } }
+        for value in [UInt32(40000), 100, 100] { withUnsafeBytes(of: value.littleEndian) { file.append(contentsOf: $0) } }
+        file.append(try ((low + high) as NSData).compressed(using: .zlib) as Data)
+        return try XCTUnwrap(Terrain(data: file))
+    }
+
+    /// Ten seconds at 10 m/s towards `x`, `y`, dropping `drop` metres per metre.
+    private func ride(x: Double, y: Double, drop: Double, accuracy: Double = 4, on terrain: Terrain?) -> Int? {
+        var meter = SlopeMeter(), shown: Int?
+        for second in 0..<10 {
+            let metres = Double(second) * 10
+            shown = meter.add(.init(time: Date(timeIntervalSince1970: Double(second)), position: CGPoint(x: x * metres, y: y * metres),
+                                    altitude: 1500 - drop * metres, accuracy: accuracy), on: terrain)
+        }
+        return shown
+    }
+
+    func testShowsTheFallLineAlsoWhenCrossingTheSlope() throws {
+        let slope = try plane(east: 0, north: tan(35 * .pi / 180))
+        XCTAssertEqual(ride(x: 0, y: 1, drop: tan(35 * .pi / 180), on: slope), 35, "straight down")
+        XCTAssertEqual(ride(x: 1, y: 0, drop: 0, on: slope), 35, "straight across, without losing height")
+        XCTAssertEqual(ride(x: 0, y: 0, drop: 0, on: slope), 35, "standing")
+        XCTAssertNil(ride(x: 0, y: 1, drop: 0.5, on: nil), "no map")
+        XCTAssertEqual(try XCTUnwrap(slope.height(at: CGPoint(x: -495, y: -495))), 4000, accuracy: 0.1, "as high as Colorado")
+    }
+
+    func testMeasuredDropCorrectsTheMap() throws {
+        let slope = try plane(east: 0, north: tan(30 * .pi / 180))
+        let corrected = try XCTUnwrap(ride(x: 0, y: 1, drop: tan(40 * .pi / 180), on: slope))
+        XCTAssertEqual(corrected, 35, accuracy: 1)
+        XCTAssertEqual(ride(x: 0, y: 1, drop: tan(40 * .pi / 180), accuracy: 30, on: slope), 30, "bad GPS altitude")
+        XCTAssertEqual(ride(x: 0, y: 1, drop: -0.5, on: slope), 30, "a lift going up")
+    }
+
+    func testKirkwoodHeightsAndSlopes() throws {
+        let kirkwood = try XCTUnwrap(ResortCatalog.bundled.resort(named: "Kirkwood"))
+        let terrain = try XCTUnwrap(Terrain.load(resort: "Kirkwood"))
+        // From the USGS point query service.
+        for (x, y, metres) in [(0.0, 0.0, 2538.9), (-1200, -900, 2624.7), (900, -1100, 2742.3), (300, 1200, 2441.3), (1500, 600, 2544.7)] {
+            XCTAssertEqual(try XCTUnwrap(terrain.height(at: CGPoint(x: x, y: y))), metres, accuracy: 2)
+        }
+        func average(_ name: String) throws -> Double {
+            let run = try XCTUnwrap(kirkwood.runs.first { $0.name == name })
+            var angles: [Double] = []
+            for (a, b) in zip(run.points, run.points.dropFirst()) {
+                for part in stride(from: 0.0, to: 1, by: 0.1) {
+                    let point = CGPoint(x: a.x + (b.x - a.x) * part, y: a.y + (b.y - a.y) * part)
+                    guard let descent = terrain.descent(at: point) else { continue }
+                    angles.append(atan(hypot(descent.dx, descent.dy)) * 180 / .pi)
+                }
+            }
+            return angles.reduce(0, +) / Double(angles.count)
+        }
+        XCTAssertEqual(try average("Hell's Delight"), 30, accuracy: 5)
+        XCTAssertLessThan(try average("Funny Bunny"), 12)
+    }
+
+    func testEveryResortHasAHeightMap() {
+        for resort in ResortCatalog.bundled.resorts {
+            guard let terrain = Terrain.load(resort: resort.name) else {
+                XCTFail("\(resort.name) has no height map")
+                continue
+            }
+            for lift in resort.lifts + resort.runs {
+                for point in lift.points where resort.distanceOutside(point) == 0 {
+                    XCTAssertNotNil(terrain.descent(at: point), "\(resort.name) \(lift.name)")
+                }
+            }
+        }
+    }
+}
+
 final class HUDTests: XCTestCase {
     static func sample() throws -> HUDData {
         let kirkwood = try XCTUnwrap(ResortCatalog.bundled.resorts.first { $0.name == "Kirkwood" })
         let run = try XCTUnwrap(kirkwood.runs.first { $0.name == "Hell's Delight" })
         return HUDData(speedMPH: 38, altitudeFeet: 9214, resortName: "Kirkwood",
                        weather: WeatherReport(temperatureF: 20, symbol: "cloud.snow.fill", condition: "Snowing", snow: "10\" snow overnight"),
-                       heading: 338, map: .init(resort: kirkwood, position: run.points[1], run: run.name))
+                       heading: 338, map: .init(resort: kirkwood, position: run.points[1], run: run.name), slope: 34)
     }
 
     private func composite(_ data: HUDData, on background: CIColor, size: CGSize) -> [UInt8] {
@@ -218,6 +306,7 @@ final class HUDTests: XCTestCase {
     func testUnknownResortHidesItsCorners() {
         let tiles = HUDRenderer(size: CGSize(width: 1080, height: 1920)).render(HUDData(heading: 10)).tiles
         XCTAssertEqual(tiles.count, 2, "speed and compass only")
+        XCTAssertEqual(HUDRenderer(size: CGSize(width: 1080, height: 1920)).render(HUDData()).tiles.count, 1, "speed only")
     }
 
     func testCompassRedrawSpeed() throws {
@@ -267,8 +356,8 @@ final class RecorderTests: XCTestCase {
         return snow
     }
 
-    static func darkest(_ rect: CGRect, in video: URL) async throws -> UInt8 {
-        let image = try await AVAssetImageGenerator(asset: AVURLAsset(url: video)).image(at: CMTime(value: 10, timescale: 30)).image
+    static func darkest(_ rect: CGRect, in video: URL, at time: CMTime = CMTime(value: 10, timescale: 30)) async throws -> UInt8 {
+        let image = try await AVAssetImageGenerator(asset: AVURLAsset(url: video)).image(at: time).image
         var gray = [UInt8](repeating: 0, count: Int(rect.width * rect.height))
         let context = CGContext(data: &gray, width: Int(rect.width), height: Int(rect.height), bitsPerComponent: 8,
                                 bytesPerRow: Int(rect.width), space: CGColorSpaceCreateDeviceGray(), bitmapInfo: 0)!
@@ -303,39 +392,16 @@ final class RideTests: XCTestCase {
         XCTAssertEqual([0, 0.99, 1, 60].map { restored.data(at: $0)?.speedMPH }, [38, 38, 45, 45])
     }
 
-    func testCleanCopyHasNoOverlay() async throws {
-        let size = CGSize(width: 1080, height: 1920)
-        let clip = try Clip.create(at: .distantPast)
-        defer { try? clip.delete() }
-        let recorder = try RideRecorder(clip: clip, size: size, fps: 30, audioSettings: nil, location: nil, compositor: HUDCompositor())
-        let hud = HUDRenderer(size: size).render(try HUDTests.sample())
-        let snow = try RecorderTests.snow()
-        for frame in 0..<30 {
-            recorder.append(snow, at: CMTime(value: CMTimeValue(frame), timescale: 30), hud: hud)
-            try await Task.sleep(for: .milliseconds(15))
-        }
-        _ = try await withCheckedThrowingContinuation { next in recorder.finish { next.resume(with: $0) } }
-        for tile in hud.tiles {
-            let area = tile.frame.intersection(CGRect(origin: .zero, size: size))
-            let clean = try await RecorderTests.darkest(area, in: clip.cleanVideo)
-            let overlay = try await RecorderTests.darkest(area, in: clip.overlayVideo)
-            XCTAssertGreaterThan(clean, 240)
-            XCTAssertLessThan(overlay, 175)
-        }
-        XCTAssertTrue(Clip.all().map(\.id).contains(clip.id))
-    }
-
-    /// 4K rides are recorded clean and get their overlay afterwards.
+    /// Rides are recorded clean and get their overlay when it is exported.
     func testOverlayAddedAfterRecording() async throws {
-        XCTAssertFalse(VideoQuality(resolution: .uhd, fps: 30).canRecordTwice)
         let size = CGSize(width: 1080, height: 1920)
         let clip = try Clip.create(at: .distantFuture)
         defer { try? clip.delete() }
-        let recorder = try RideRecorder(clip: clip, size: size, fps: 30, withOverlay: false, audioSettings: nil, location: nil, compositor: HUDCompositor())
+        let recorder = try RideRecorder(clip: clip, size: size, fps: 30, audioSettings: nil, location: nil)
         let hud = HUDRenderer(size: size).render(try HUDTests.sample())
         let snow = try RecorderTests.snow()
         for frame in 0..<30 {
-            recorder.append(snow, at: CMTime(value: CMTimeValue(frame), timescale: 30), hud: hud)
+            recorder.append(snow, at: CMTime(value: CMTimeValue(frame), timescale: 30), data: hud.data)
             try await Task.sleep(for: .milliseconds(15))
         }
         _ = try await withCheckedThrowingContinuation { next in recorder.finish { next.resume(with: $0) } }
@@ -345,7 +411,10 @@ final class RideTests: XCTestCase {
         for tile in hud.tiles {
             let value = try await RecorderTests.darkest(tile.frame.intersection(CGRect(origin: .zero, size: size)), in: clip.overlayVideo)
             XCTAssertLessThan(value, 175)
+            let clean = try await RecorderTests.darkest(tile.frame.intersection(CGRect(origin: .zero, size: size)), in: clip.cleanVideo)
+            XCTAssertGreaterThan(clean, 240)
         }
+        XCTAssertTrue(Clip.all().map(\.id).contains(clip.id))
         let made = try await AVURLAsset(url: clip.overlayVideo).loadTracks(withMediaType: .video)[0].load(.naturalSize)
         XCTAssertEqual(made, size)
         // Recording generates a cached JPEG thumbnail so Rides opens without decoding 4K HEVC.
@@ -475,6 +544,49 @@ final class HistoryTests: XCTestCase {
     }
 }
 
+final class TrimTests: XCTestCase {
+    /// As Photos on iOS 26 writes it.
+    func testReadsATrimMadeInPhotos() throws {
+        func edits(_ json: String) throws -> Data { try (Data(json.utf8) as NSData).compressed(using: .zlib) as Data }
+        let trim = #"{"formatVersion":1,"adjustments":[{"formatVersion":1,"enabled":true,"settings":{"endTime":{"flags":1,"value":3089,"timescale":600,"epoch":0},"startTime":{"flags":1,"value":1111,"timescale":600,"epoch":0}},"identifier":"Trim","formatIdentifier":"com.apple.photo"}]}"#
+        let range = try XCTUnwrap(PhotoLibrary.trim(in: edits(trim)))
+        XCTAssertEqual(range.start.seconds, 1.852, accuracy: 0.001)
+        XCTAssertEqual(range.end.seconds, 5.148, accuracy: 0.001)
+        XCTAssertNil(PhotoLibrary.trim(in: try edits(#"{"adjustments":[{"identifier":"Crop","enabled":true,"settings":{"angle":2}}]}"#)))
+        XCTAssertNil(PhotoLibrary.trim(in: Data("something else".utf8)))
+    }
+
+    /// The map appears half a second into the ride. A video that is cut to start later has to show it from its first frame.
+    func testOverlayStaysInStepWithATrimmedVideo() async throws {
+        let size = CGSize(width: 1080, height: 1920)
+        try? Clip.create(at: Date(timeIntervalSince1970: 2000)).delete()
+        let clip = try Clip.create(at: Date(timeIntervalSince1970: 2000))
+        defer { try? clip.delete() }
+        let recorder = try RideRecorder(clip: clip, size: size, fps: 30, audioSettings: nil, location: nil)
+        let data = try HUDTests.sample(), snow = try RecorderTests.snow()
+        for frame in 0..<45 {
+            recorder.append(snow, at: CMTime(value: CMTimeValue(frame), timescale: 30), data: frame < 15 ? HUDData() : data)
+            try await Task.sleep(for: .milliseconds(15))
+        }
+        _ = try await withCheckedThrowingContinuation { next in recorder.finish { next.resume(with: $0) } }
+        let map = try XCTUnwrap(HUDRenderer(size: size).render(data).tiles.last).frame.intersection(CGRect(origin: .zero, size: size))
+
+        for (start, end, isShown) in [(0.0, 0.4, false), (0.7, 1.2, true)] {
+            var video = try await clip.video()
+            video.trim = CMTimeRange(start: CMTime(seconds: start, preferredTimescale: 600), end: CMTime(seconds: end, preferredTimescale: 600))
+            try await OverlayExporter.export(clip, video: video)
+            let made = AVURLAsset(url: clip.overlayVideo)
+            let length = try await made.load(.duration).seconds
+            XCTAssertEqual(length, end - start, accuracy: 0.05)
+            let darkest = try await RecorderTests.darkest(map, in: clip.overlayVideo, at: .zero)
+            if isShown { XCTAssertLessThan(darkest, 175) } else { XCTAssertGreaterThan(darkest, 240) }
+            let playable = await video.playable()
+            let shown = try await playable.load(.duration).seconds
+            XCTAssertEqual(shown, end - start, accuracy: 0.01)
+        }
+    }
+}
+
 final class ExportTests: XCTestCase {
     /// Starting a recording or leaving the app stops an export at any point. It has to end without a crash,
     /// leave nothing half done, and work the next time.
@@ -483,13 +595,13 @@ final class ExportTests: XCTestCase {
         try? Clip.create(at: Date(timeIntervalSince1970: 1000)).delete()  // left over if an earlier test run crashed
         let clip = try Clip.create(at: Date(timeIntervalSince1970: 1000))
         defer { try? clip.delete() }
-        let recorder = try RideRecorder(clip: clip, size: size, fps: 30, withOverlay: false, audioSettings: [
+        let recorder = try RideRecorder(clip: clip, size: size, fps: 30, audioSettings: [
             AVFormatIDKey: kAudioFormatMPEG4AAC, AVSampleRateKey: 44100, AVNumberOfChannelsKey: 1,
-        ], location: nil, compositor: HUDCompositor())
+        ], location: nil)
         let hud = HUDRenderer(size: size).render(try HUDTests.sample())
         let snow = try RecorderTests.snow()
         for frame in 0..<150 {
-            recorder.append(snow, at: CMTime(value: CMTimeValue(frame), timescale: 30), hud: hud)
+            recorder.append(snow, at: CMTime(value: CMTimeValue(frame), timescale: 30), data: hud.data)
             recorder.append(audio: try Self.tone(at: frame))
             try await Task.sleep(for: .milliseconds(8))
         }
@@ -693,5 +805,30 @@ final class PlacementTests: XCTestCase {
         shot.name = "hdr"
         shot.lifetime = .keepAlways
         add(shot)
+    }
+}
+
+final class SwipeSelectionTests: XCTestCase {
+    private let items = Array(0..<10)
+
+    func testSwipePicksARangeAndLetsGoWhenGoingBack() {
+        var selection = SwipeSelection<Int>()
+        selection.toggle(9)
+        selection.startSwipe(at: 2, in: items)
+        selection.continueSwipe(to: 6, in: items)
+        XCTAssertEqual(selection.ids, [2, 3, 4, 5, 6, 9])
+        selection.continueSwipe(to: 1, in: items)
+        XCTAssertEqual(selection.ids, [1, 2, 9])
+        selection.endSwipe()
+        selection.continueSwipe(to: 5, in: items)
+        XCTAssertEqual(selection.ids, [1, 2, 9])
+    }
+
+    func testSwipeFromAPickedItemUnpicksAndStopsAtTheLast() {
+        var selection = SwipeSelection<Int>()
+        for item in items { selection.toggle(item) }
+        selection.startSwipe(at: 7, in: items)
+        selection.continueSwipe(to: 40, in: items)
+        XCTAssertEqual(selection.ids, Set(0..<7))
     }
 }

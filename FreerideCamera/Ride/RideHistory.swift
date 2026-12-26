@@ -11,6 +11,8 @@ struct Descent: Codable, Equatable, Identifiable, Sendable {
         var metres = 0.0
         var maxSpeed = 0.0
         var vertical = 0.0
+        /// Degrees. Nil for rides from before the app measured it.
+        var steepest: Int?
     }
 
     var id = UUID()
@@ -33,6 +35,8 @@ struct RideStats: Equatable, Sendable {
     private(set) var miles = 0.0
     private(set) var movingSeconds = 0.0
     private(set) var topAltitudeFeet = 0.0
+    /// Degrees.
+    private(set) var steepest: Int?
 
     var averageMPH: Double { movingSeconds > 0 ? miles / movingSeconds * 3600 : 0 }
     var verticalFeetPerRun: Double { runs > 0 ? verticalFeet / Double(runs) : 0 }
@@ -52,6 +56,7 @@ struct RideStats: Equatable, Sendable {
             maxMPH = max(maxMPH, (pieces.map(\.maxSpeed).max() ?? 0) * 2.236936)
             miles += pieces.reduce(0) { $0 + $1.metres } / 1609.344
             movingSeconds += pieces.reduce(0) { $0 + $1.movingSeconds }
+            if let slope = pieces.compactMap(\.steepest).max() { steepest = max(steepest ?? 0, slope) }
             topAltitudeFeet = max(topAltitudeFeet, descent.topAltitude * 3.28084)
         }
         days = dates.count
@@ -70,6 +75,8 @@ struct DescentDetector {
         /// Metres and metres per second.
         var altitude: Double
         var speed: Double
+        /// Degrees.
+        var slope: Int?
     }
 
     /// A climb or drop has to be this many metres to count: more than altitude noise or a roller on the run.
@@ -151,6 +158,9 @@ struct DescentDetector {
             descent.pieces[index].metres += to.speed * seconds
             // Two fixes in a row have to agree, so one GPS spike can't set a record.
             descent.pieces[index].maxSpeed = max(descent.pieces[index].maxSpeed, min(from.speed, to.speed))
+            if let before = from.slope, let after = to.slope {
+                descent.pieces[index].steepest = max(descent.pieces[index].steepest ?? 0, min(before, after))
+            }
         }
         descent.end = newest.time
         current = descent

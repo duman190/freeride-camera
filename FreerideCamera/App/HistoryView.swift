@@ -148,6 +148,7 @@ private struct StatsSection: View {
                 if showsDays { tile("Days", Double(stats.days)) }
                 tile("Time moving", text: Duration.seconds(stats.movingSeconds).formatted(.units(allowed: [.hours, .minutes, .seconds], width: .narrow, maximumUnitCount: 2)))
                 tile("Highest", stats.topAltitudeFeet, "ft")
+                if let steepest = stats.steepest { tile("Steepest", Double(steepest), "°") }
             }
             .padding(.vertical, 6)
             .task {

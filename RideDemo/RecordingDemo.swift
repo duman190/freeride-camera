@@ -1,6 +1,6 @@
 import XCTest
 
-/// Records short clips with both cameras of a real iPhone. The clips stay in the app and in Photos.
+/// Records short clips with both cameras of a real iPhone. The clips go to Photos, which the app needs access to.
 final class RecordingDemo: XCTestCase {
     @MainActor func testBothCamerasRecord() async throws {
         let app = XCUIApplication()
@@ -66,12 +66,8 @@ final class RecordingDemo: XCTestCase {
         app.buttons["Stop recording"].tap()
         let ready = expectation(for: NSPredicate(format: "isEnabled == true"), evaluatedWith: app.buttons["Record"])
         await fulfillment(of: [ready], timeout: 30)
-        // In 4K the overlay is added now, then the video goes to Photos.
-        let progress = app.staticTexts["Adding overlay…"]
-        _ = progress.waitForExistence(timeout: 3)
-        let started = Date.now
-        XCTAssertTrue(progress.waitForNonExistence(timeout: 60), "the overlay never finished")
-        print("OVERLAY took \(Date.now.timeIntervalSince(started)) s")
+        // Photos takes the video over in the background.
+        try await Task.sleep(for: .seconds(3))
         XCTAssertFalse(app.alerts.firstMatch.exists, "saving reported a problem")
     }
 }

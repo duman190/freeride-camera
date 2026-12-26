@@ -12,17 +12,18 @@ final class CameraModel {
     private(set) var isRecording = false
     private(set) var isSaving = false
     private(set) var recordingStart: Date?
-    /// Overlay versions still being made from 4K recordings.
-    private(set) var pendingOverlays = 0
+    /// Rides waiting for a version with the overlay; the first is being made.
+    private(set) var exporting: [Clip] = []
+    private(set) var exportProgress = 0.0
     private(set) var thumbnail: UIImage?
     var message: String?
 
     let tracker: RideTracker
     @ObservationIgnored let source: CameraSource
     @ObservationIgnored let hud = HUDEngine()
-    @ObservationIgnored private let compositor = HUDCompositor()
     @ObservationIgnored private let recorder: RecorderBox
     @ObservationIgnored private var overlayTask: Task<Void, Never>?
+    @ObservationIgnored private var moveTask: Task<Void, Never>?
     @ObservationIgnored private let heavyImpact = UIImpactFeedbackGenerator(style: .heavy)
     @ObservationIgnored private let mediumImpact = UIImpactFeedbackGenerator(style: .medium)
     @ObservationIgnored private let lightImpact = UIImpactFeedbackGenerator(style: .light)
@@ -49,8 +50,7 @@ final class CameraModel {
 
         source.onVideo = { [hud, weak self] pixels, time in
             guard let recorder = box.current else { return }
-            let size = CGSize(width: CVPixelBufferGetWidth(pixels), height: CVPixelBufferGetHeight(pixels))
-            recorder.append(pixels, at: time, hud: hud.frame(for: size), hudData: hud.currentData)
+            recorder.append(pixels, at: time, data: hud.currentData)
             if !recorder.isHealthy { DispatchQueue.main.async { self?.stopRecording() } }
         }
         source.onAudio = { box.current?.append(audio: $0) }
@@ -66,7 +66,12 @@ final class CameraModel {
         lightImpact.prepare()
         source.start()
         tracker.start()
-        makePendingOverlays()
+        Task {
+            await moveToPhotos(quietly: true)
+            let wanted = await Task.detached(priority: .utility) { Clip.all().filter(\.wantsOverlay) }.value
+            exporting += wanted.reversed().filter { !exporting.contains($0) }
+            makeOverlays()
+        }
     }
 
     func disappear() {
@@ -84,7 +89,7 @@ final class CameraModel {
     /// Live preview never needs 4K HUD bitmaps: in 4K mode only the clean video records live, so 1080p HUD
     /// matches Retina display density with 4x fewer pixels; in HD mode it matches the recorded video 1:1.
     private var previewHUDSize: CGSize {
-        if camera.quality.canRecordTwice { return videoSize }
+        if camera.quality.isHD { return videoSize }
         return camera.screenRotation % 180 == 0 ? CGSize(width: 1080, height: 1920) : CGSize(width: 1920, height: 1080)
     }
 
@@ -154,10 +159,9 @@ final class CameraModel {
         let quality = camera.quality
         let location = tracker.lastLocation
         let source = source
-        let compositor = compositor
         let recorderBox = recorder
         let hud = hud
-        let usesMovieRecorder = source.hasMovieRecorder && !quality.canRecordTwice
+        let usesMovieRecorder = source.hasMovieRecorder && !quality.isHD
 
         source.mediaQueue.async {
             do {
@@ -170,9 +174,8 @@ final class CameraModel {
                 let settings = source.recordingSettings
                 let new = try RideRecorder(
                     clip: Clip.create(), size: size, fps: quality.fps,
-                    withOverlay: quality.canRecordTwice,
                     videoSettings: settings.video, audioSettings: settings.audio,
-                    location: location, compositor: compositor)
+                    location: location)
                 recorderBox.current = new
             } catch {
                 Task { @MainActor [weak self] in
@@ -194,8 +197,7 @@ final class CameraModel {
         mediumImpact.impactOccurred()
         heavyImpact.prepare()
         // Finishing can outlast a switch to another app.
-        let background = UIApplication.shared.beginBackgroundTask()
-        let location = tracker.lastLocation
+        let background = BackgroundTime()
         source.mediaQueue.async { [recorder] in
             let finished = recorder.current
             recorder.current = nil
@@ -203,15 +205,16 @@ final class CameraModel {
             recorder.movie = nil
             let handle: (Result<Clip, Error>) -> Void = { result in
                 Task { @MainActor in
-                    await self.handleFinished(result, location: location, background: background)
+                    await self.handleFinished(result)
+                    background.end()
                 }
             }
             if let movie { return movie.finish(completion: handle) }
             guard let finished else {
                 Task { @MainActor in
                     self.isSaving = false
-                    self.makePendingOverlays()
-                    UIApplication.shared.endBackgroundTask(background)
+                    self.makeOverlays()
+                    background.end()
                 }
                 return
             }
@@ -221,76 +224,115 @@ final class CameraModel {
         hud.setSize(previewHUDSize)
     }
 
-    /// Re-enables recording immediately after the file closes; Photos import runs asynchronously in the background.
-    private func handleFinished(_ result: Result<Clip, Error>, location: CLLocation?, background: UIBackgroundTaskIdentifier) async {
+    /// Re-enables recording as soon as the file is closed; Photos takes it over in the background.
+    private func handleFinished(_ result: Result<Clip, Error>) async {
         switch result {
         case .failure(let error):
             isSaving = false
             message = "Recording failed: \(error.localizedDescription)"
-            makePendingOverlays()
-            UIApplication.shared.endBackgroundTask(background)
+            makeOverlays()
         case .success(let clip):
+            clip.isPending = true
             thumbnail = await clip.thumbnail()
-            let hasOverlay = FileManager.default.fileExists(atPath: clip.overlayVideo.path)
-            if !hasOverlay {
-                clip.isPending = true
-                isSaving = false
-                makePendingOverlays()
-                UIApplication.shared.endBackgroundTask(background)
-                return
-            }
-            // Unlock controls immediately while Photos copies the finished HD clip asynchronously.
             isSaving = false
-            makePendingOverlays()
-            Task {
-                do {
-                    try await PhotoSaver.save(clip.overlayVideo, location: location)
-                    try? FileManager.default.removeItem(at: clip.overlayVideo)
-                } catch {
-                    message = "Couldn't add the video to Photos. It is in the Files app, under On My iPhone → FreerideCam."
-                }
-                UIApplication.shared.endBackgroundTask(background)
-            }
+            makeOverlays()
+            await moveToPhotos()
         }
     }
 
-    /// Makes overlay versions one by one while nothing is recording.
-    private func makePendingOverlays() {
+    // MARK: Photos
+
+    /// Moves a ride of an older version to Photos, so it can be used there.
+    func moveToPhotos(_ clip: Clip) async {
+        clip.isPending = true
+        await moveToPhotos()
+    }
+
+    /// Hands every new video over to Photos, one after another. What fails stays in the app and is tried again next time.
+    private func moveToPhotos(quietly: Bool = false) async {
+        let previous = moveTask
+        let task = Task {
+            await previous?.value
+            let clips = await Task.detached(priority: .userInitiated) { Clip.all().filter(\.isPending) }.value
+            var problem: Error?
+            for clip in clips.reversed() {
+                do { try await clip.moveToPhotos() } catch { problem = error }
+            }
+            if let problem, !quietly { message = "The video is safe under Rides, but it isn't in Photos. \(problem.localizedDescription)" }
+        }
+        moveTask = task
+        await task.value
+    }
+
+    /// Makes a version with the overlay and adds it to Photos, next to the original.
+    func exportOverlay(_ clip: Clip) {
+        guard !exporting.contains(clip) else { return }
+        clip.wantsOverlay = true
+        exporting.append(clip)
+        makeOverlays()
+    }
+
+    /// Works through `exporting` while nothing is recording.
+    private func makeOverlays() {
+        guard !isRecording, !exporting.isEmpty, overlayTask?.isCancelled ?? true else { return }
         let previous = overlayTask
-        previous?.cancel()
         overlayTask = Task {
             await previous?.value
-            let clips = await Task.detached(priority: .utility) { Clip.all().filter(\.isPending) }.value
-            guard !Task.isCancelled else { return }
-            pendingOverlays = clips.count
-            guard !clips.isEmpty, !isRecording else { return }
-            for clip in clips.reversed() {
-                guard !Task.isCancelled else { return }
-                do {
-                    if !FileManager.default.fileExists(atPath: clip.overlayVideo.path) { try await OverlayExporter.export(clip) }
-                    clip.isPending = false
-                    pendingOverlays -= 1
-                } catch {
-                    // Stopped by a new recording or by leaving the app: it stays pending. Anything else won't fix itself.
-                    guard !Task.isCancelled, UIApplication.shared.applicationState == .active else { return }
-                    clip.isPending = false
-                    pendingOverlays -= 1
-                    guard FileManager.default.fileExists(atPath: clip.folder.path) else { continue }  // deleted meanwhile
-                    message = "Couldn't add the overlay to \(clip.title). The video without it is safe under Rides."
-                    continue
-                }
-                do {
-                    try await PhotoSaver.save(clip.overlayVideo)
-                    try? FileManager.default.removeItem(at: clip.overlayVideo)
-                } catch {
-                    message = "Couldn't add the video to Photos. It is in the Files app, under On My iPhone → FreerideCam."
+            await moveTask?.value
+            while !Task.isCancelled, let clip = exporting.first, await makeOverlay(clip) {
+                clip.wantsOverlay = false
+                exporting.removeAll { $0 == clip }
+            }
+            if !Task.isCancelled { overlayTask = nil }
+        }
+    }
+
+    /// False if it was interrupted and has to be made later.
+    private func makeOverlay(_ clip: Clip) async -> Bool {
+        exportProgress = 0
+        guard FileManager.default.fileExists(atPath: clip.folder.path) else { return true }  // deleted meanwhile
+        do {
+            if !FileManager.default.fileExists(atPath: clip.overlayVideo.path) {
+                try await OverlayExporter.export(clip) { progress in
+                    Task { @MainActor [weak self] in self?.exportProgress = progress }
                 }
             }
+        } catch {
+            // Stopped by a new recording or by leaving the app. Anything else won't fix itself.
+            guard !Task.isCancelled, UIApplication.shared.applicationState == .active else { return false }
+            if FileManager.default.fileExists(atPath: clip.folder.path) {
+                message = "Couldn't add the overlay to \(clip.title). \(error.localizedDescription)"
+            }
+            return true
         }
+        do {
+            try await PhotoLibrary.move(clip.overlayVideo, name: clip.title + " overlay", besides: clip.photoID)
+            try? FileManager.default.removeItem(at: clip.overlayVideo)
+        } catch {
+            message = "Couldn't add the video to Photos. It is in the Files app, under On My iPhone → FreerideCam. \(error.localizedDescription)"
+        }
+        return true
     }
 
     func refreshThumbnail() async {
         let latest = await Clip.loadAll().first
         thumbnail = await latest?.thumbnail()
+    }
+}
+
+/// Keeps the app running for a moment after the user leaves it.
+@MainActor
+private final class BackgroundTime {
+    private var id = UIBackgroundTaskIdentifier.invalid
+
+    init() {
+        id = UIApplication.shared.beginBackgroundTask { [weak self] in
+            MainActor.assumeIsolated { self?.end() }
+        }
+    }
+
+    func end() {
+        UIApplication.shared.endBackgroundTask(id)
+        id = .invalid
     }
 }

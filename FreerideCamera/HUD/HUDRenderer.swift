@@ -5,11 +5,11 @@ import UIKit
 /// Draws the HUD. The preview and the recorded video both use its output, so they always match.
 /// Each corner is redrawn only when its own values change. Not thread safe: `HUDEngine` owns it.
 final class HUDRenderer {
-    private enum Corner: Hashable { case speed, resort, compass, map }
+    private enum Corner: Hashable { case speed, resort, slope, map }
     private enum Content: Equatable {
         case speed(Int?, Int?)
         case resort(String?, WeatherReport?)
-        case compass(Int)
+        case slope(Int?, heading: Int?)
         case map(HUDData.Map, Int?)
     }
 
@@ -32,10 +32,9 @@ final class HUDRenderer {
     private var mapStatic: (key: MapStaticKey, data: Data, width: Int, height: Int)?
     private var mapArrowSprite: CGImage?
     private var mapDotSprite: CGImage?
-    private var compassDialBuffer: (data: Data, width: Int, height: Int)?
-    private var rotateScratch: [UInt8] = []
-    private var compassPointerSprite: CGImage?
-    private var cardinalSprites: [String: CGImage] = [:]
+    private var slopeNumber: (slope: Int?, data: Data)?
+    private var compassStrip: CGImage?
+    private var compassPointer: CGImage?
     private let haloEngine = FastHaloEngine()
 
     /// Room around each tile for its glow.
@@ -57,9 +56,7 @@ final class HUDRenderer {
     }
 
     func render(_ data: HUDData) -> HUDFrame {
-        let compass = data.heading.map { heading in
-            renderCompassTile(heading)
-        }
+        let slope = data.slope == nil && data.heading == nil ? nil : renderSlopeTile(data.slope, heading: data.heading)
         let map = data.map.map { map in
             renderMapTile(map, heading: data.heading)
         }
@@ -70,7 +67,7 @@ final class HUDRenderer {
         let speed = tile(.speed, .speed(data.speedMPH, data.altitudeFeet), CGSize(width: 180, height: 104), .topLeft) { ctx, box in
             self.drawSpeed(data.speedMPH, altitude: data.altitudeFeet, in: box, context: ctx)
         }
-        return HUDFrame(size: size, data: data, tiles: [speed, resort, compass, map].compactMap { $0 })
+        return HUDFrame(size: size, data: data, tiles: [speed, resort, slope, map].compactMap { $0 })
     }
 
     private func tileGeometry(_ box: CGSize, _ position: UIRectCorner) -> (area: CGRect, pixels: CGRect) {
@@ -252,150 +249,115 @@ final class HUDRenderer {
         flake?.draw(at: CGPoint(x: detailX - flake!.size.width - 5, y: y + (detail.size().height - flake!.size.height) / 2))
     }
 
-    // MARK: Compass (NEON vImage-rotated dial + cached pointer & cardinals + tiny degree glow)
+    // MARK: Slope & Compass (cached number + a slice of one long pre-rendered compass strip)
 
-    private func renderCompassTile(_ heading: Int) -> HUDTile {
-        let content = Content.compass(heading)
-        if let cached = tiles[.compass], cached.content == content { return cached.tile }
-        let boxSize = CGSize(width: 104, height: 104)
-        let (area, pixels) = tileGeometry(boxSize, .bottomLeft)
-        let box = CGRect(origin: CGPoint(x: Self.bleed, y: Self.bleed), size: boxSize)
-        let center = CGPoint(x: box.midX, y: box.midY)
+    private static let slopeBox = CGSize(width: 144, height: 104)
+    private static let stripHeight: CGFloat = 34
+    private static let pointsPerDegree: CGFloat = 1.45
+    /// The strip repeats this much of the circle at both ends, so every heading finds a full window.
+    private static let stripMargin: CGFloat = 75
+
+    /// The slope angle, with the compass as a strip below it.
+    private func renderSlopeTile(_ slope: Int?, heading: Int?) -> HUDTile {
+        let content = Content.slope(slope, heading: heading)
+        if let cached = tiles[.slope], cached.content == content { return cached.tile }
+        let (area, pixels) = tileGeometry(Self.slopeBox, .bottomLeft)
+        let box = CGRect(origin: CGPoint(x: Self.bleed, y: Self.bleed), size: Self.slopeBox)
         let outW = max(1, Int((area.size.width * scale).rounded()))
         let outH = max(1, Int((area.size.height * scale).rounded()))
 
-        // 1. Pre-render the glowing dial ring ONCE into a raw BGRA buffer for NEON vImage rotation.
-        if compassDialBuffer == nil || compassDialBuffer?.width != outW || compassDialBuffer?.height != outH {
-            let radius = box.width / 2 - 7
-            let drawDial: (CGContext) -> Void = { context in
-                UIColor.white.set()
-                context.saveGState()
-                context.translateBy(x: center.x, y: center.y)
-                for tick in 0..<24 {
-                    context.saveGState()
-                    context.rotate(by: CGFloat(tick) * .pi / 12)
-                    if tick % 6 == 0 {
-                        let letter = Self.text(["N", "E", "S", "W"][tick / 6], tick == 0 ? 17 : 13, tick == 0 ? .black : .bold)
-                        letter.draw(at: CGPoint(x: -letter.size().width / 2, y: -radius + 7 - letter.size().height / 2))
-                    } else {
-                        context.setLineWidth(tick % 3 == 0 ? 2.4 : 1.4)
-                        context.setLineCap(.round)
-                        context.move(to: CGPoint(x: 0, y: -radius))
-                        context.addLine(to: CGPoint(x: 0, y: -radius + (tick % 3 == 0 ? 9 : 6)))
-                        context.strokePath()
-                    }
-                    context.restoreGState()
+        // The number changes once a second at most, the heading 15 times.
+        if slopeNumber == nil || slopeNumber?.slope != slope {
+            var data = Data(count: outW * outH * 4)
+            if let slope {
+                let image = glowing(size: area.size, scale: scale) { _ in
+                    let font = Self.font(64, .bold), baseline = box.minY + 50
+                    let digits = Self.text("\(slope)", 64, .bold, kern: -2)
+                    digits.draw(at: CGPoint(x: box.minX - 2, y: baseline - font.ascender))
+                    let x = box.minX + digits.size().width
+                    Self.text("°", 50, .bold).draw(at: CGPoint(x: x - 2, y: baseline - font.capHeight + Self.font(50, .bold).capHeight - Self.font(50, .bold).ascender))
+                    Self.text("SLOPE", 14, .bold, kern: 0.5).draw(at: CGPoint(x: x + 4, y: baseline - Self.font(14, .bold).ascender))
                 }
-                context.restoreGState()
+                if let bytes = image.dataProvider?.data as Data? { data = bytes }
             }
-            let haloCG = haloEngine.makeHalo(size: area.size, haloScale: Self.haloScale, draw: drawDial)
-            let (rawBuf, _) = Self.renderZeroCopyBGRA(width: outW, height: outH, scale: scale) { ctx in
-                ctx.interpolationQuality = .low
-                ctx.saveGState()
-                ctx.translateBy(x: 0, y: area.size.height)
-                ctx.scaleBy(x: 1, y: -1)
-                ctx.draw(haloCG, in: CGRect(origin: .zero, size: area.size))
-                ctx.restoreGState()
-                UIGraphicsPushContext(ctx)
-                drawDial(ctx)
-                UIGraphicsPopContext()
-            }
-            compassDialBuffer = (Data(bytes: rawBuf.bytes, count: rawBuf.length), outW, outH)
+            slopeNumber = (slope, data)
         }
 
-        if compassPointerSprite == nil {
-            let ptrSize = CGSize(width: 56, height: 56)
-            compassPointerSprite = glowing(size: ptrSize, scale: scale) { _ in
-                UIColor.white.set()
-                let cx = ptrSize.width / 2, topY = ptrSize.height / 2
-                let pointer = UIBezierPath()
-                pointer.move(to: CGPoint(x: cx, y: topY + 5))
-                pointer.addLine(to: CGPoint(x: cx - 5.5, y: topY - 5))
-                pointer.addLine(to: CGPoint(x: cx + 5.5, y: topY - 5))
-                pointer.close()
-                pointer.fill()
-            }
-        }
+        let outBuf = NSMutableData(data: slopeNumber!.data)
+        if let heading {
+            let ctx = Self.makeBGRAContext(width: outW, height: outH, scale: scale, data: outBuf.mutableBytes)
+            ctx.interpolationQuality = .low
+            let strip = makeCompassStrip(), pointer = makeCompassPointer()
+            let stripTop = box.maxY - Self.stripHeight
 
-        // 2. Cache the 8 glowing cardinal labels ("N", "NE", ..., "NW") ONCE.
-        let cardinalText = Heading.cardinal(Double(heading))
-        let cardinalBox = CGSize(width: 78, height: 54)
-        let cardinalSprite: CGImage = {
-            if let cached = cardinalSprites[cardinalText] { return cached }
-            let rendered = glowing(size: cardinalBox, scale: scale) { _ in
-                let label = Self.text(cardinalText, 25, .bold)
-                label.draw(at: CGPoint(x: (cardinalBox.width - label.size().width) / 2,
-                                       y: (cardinalBox.height - label.size().height) / 2))
-            }
-            cardinalSprites[cardinalText] = rendered
-            return rendered
-        }()
-
-        // 3. Glow ONLY the tiny degree box (64x40 pts -> ~96x60 px at 1.5x = 5,760 px -> ~0.1 ms in vImage!).
-        let degreeBox = CGSize(width: 64, height: 40)
-        let degreeSprite = glowing(size: degreeBox, scale: scale) { _ in
-            let label = Self.text("\(heading)°", 14, .semibold)
-            label.draw(at: CGPoint(x: (degreeBox.width - label.size().width) / 2 + 2,
-                                   y: (degreeBox.height - label.size().height) / 2))
-        }
-
-        // 4. Rotate dial buffer directly into our zero-copy output buffer using NEON `vImageRotate_ARGB8888`
-        //    with a reused scratch buffer (avoids multi-MB malloc/free inside Accelerate on every degree tick).
-        let outBuf = NSMutableData(length: outW * outH * 4)!
-        if let dial = compassDialBuffer {
-            dial.data.withUnsafeBytes { srcRaw in
-                var srcBuf = vImage_Buffer(data: UnsafeMutableRawPointer(mutating: srcRaw.baseAddress!),
-                                           height: vImagePixelCount(outH), width: vImagePixelCount(outW), rowBytes: outW * 4)
-                var dstBuf = vImage_Buffer(data: outBuf.mutableBytes,
-                                           height: vImagePixelCount(outH), width: vImagePixelCount(outW), rowBytes: outW * 4)
-                var clearBG: [UInt8] = [0, 0, 0, 0]
-                let radians = Float(heading) * .pi / 180.0
-                let needed = vImageRotate_ARGB8888(&srcBuf, &dstBuf, nil, radians, &clearBG,
-                                                   vImage_Flags(kvImageBackgroundColorFill | kvImageGetTempBufferSize))
-                if needed > 0 && rotateScratch.count < needed {
-                    rotateScratch = [UInt8](repeating: 0, count: needed)
-                }
-                _ = rotateScratch.withUnsafeMutableBytes { scratch in
-                    vImageRotate_ARGB8888(&srcBuf, &dstBuf, scratch.baseAddress, radians, &clearBG,
-                                          vImage_Flags(kvImageBackgroundColorFill))
-                }
-            }
-        }
-
-        // 5. Stamp cached pointer, cached cardinal, and tiny degree sprite directly onto the output buffer.
-        let ctx = Self.makeBGRAContext(width: outW, height: outH, scale: scale, data: outBuf.mutableBytes)
-        ctx.interpolationQuality = .low
-        if let ptr = compassPointerSprite {
-            let ptrSize = CGSize(width: 56, height: 56)
+            // Fade out at both ends.
             ctx.saveGState()
-            ctx.translateBy(x: center.x, y: box.minY)
-            ctx.scaleBy(x: 1, y: -1)
-            ctx.draw(ptr, in: CGRect(x: -ptrSize.width / 2, y: -ptrSize.height / 2,
-                                     width: ptrSize.width, height: ptrSize.height))
+            ctx.clip(to: CGRect(x: 0, y: stripTop - Self.bleed, width: area.width, height: Self.stripHeight + 2 * Self.bleed), mask: Self.stripFade)
+            let x = box.midX - (CGFloat(heading) + Self.stripMargin) * Self.pointsPerDegree
+            Self.stamp(strip.image, in: CGRect(origin: CGPoint(x: x, y: stripTop - Self.bleed), size: strip.size), context: ctx)
             ctx.restoreGState()
+            Self.stamp(pointer, in: CGRect(x: box.midX - 28, y: stripTop - 28, width: 56, height: 56), context: ctx)
         }
-        // Align cardinal & degree centers to match exact original draw origins:
-        //   cardinal top = center.y - 22 (line height ~30 -> midY ≈ center.y - 7)
-        //   degrees  top = center.y + 6  (line height ~17 -> midY ≈ center.y + 14.5)
-        let cardLineH = Self.font(25, .bold).lineHeight
-        ctx.saveGState()
-        ctx.translateBy(x: center.x, y: center.y - 22 + cardLineH / 2)
-        ctx.scaleBy(x: 1, y: -1)
-        ctx.draw(cardinalSprite, in: CGRect(x: -cardinalBox.width / 2, y: -cardinalBox.height / 2,
-                                            width: cardinalBox.width, height: cardinalBox.height))
-        ctx.restoreGState()
-
-        let degLineH = Self.font(14, .semibold).lineHeight
-        ctx.saveGState()
-        ctx.translateBy(x: center.x, y: center.y + 6 + degLineH / 2)
-        ctx.scaleBy(x: 1, y: -1)
-        ctx.draw(degreeSprite, in: CGRect(x: -degreeBox.width / 2, y: -degreeBox.height / 2,
-                                          width: degreeBox.width, height: degreeBox.height))
-        ctx.restoreGState()
-
         let result = makeTile(image: Self.wrapBGRA(outBuf, width: outW, height: outH), pixels: pixels)
-        tiles[.compass] = (content, result)
+        tiles[.slope] = (content, result)
         return result
+    }
+
+    /// Draws an image upright in a context that counts from the top.
+    private static func stamp(_ image: CGImage, in rect: CGRect, context: CGContext) {
+        context.saveGState()
+        context.translateBy(x: rect.minX, y: rect.maxY)
+        context.scaleBy(x: 1, y: -1)
+        context.draw(image, in: CGRect(origin: .zero, size: rect.size))
+        context.restoreGState()
+    }
+
+    private static let stripFade: CGImage = {
+        let context = CGContext(data: nil, width: 256, height: 1, bitsPerComponent: 8, bytesPerRow: 256,
+                                space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGImageAlphaInfo.none.rawValue)!
+        let grays: [CGFloat] = [0, 0, 1, 1, 0, 0]
+        let gradient = CGGradient(colorsSpace: CGColorSpaceCreateDeviceGray(),
+                                  colors: grays.map { CGColor(gray: $0, alpha: 1) } as CFArray, locations: [0, 0.12, 0.34, 0.66, 0.88, 1])!
+        context.drawLinearGradient(gradient, start: .zero, end: CGPoint(x: 256, y: 0), options: [])
+        return context.makeImage()!
+    }()
+
+    private func makeCompassStrip() -> (image: CGImage, size: CGSize) {
+        let size = CGSize(width: (360 + 2 * Self.stripMargin) * Self.pointsPerDegree, height: Self.stripHeight + 2 * Self.bleed)
+        if let compassStrip { return (compassStrip, size) }
+        let image = glowing(size: size, scale: scale) { context in
+            UIColor.white.set()
+            context.setLineCap(.round)
+            for degrees in stride(from: -60, through: 420, by: 15) {
+                let x = (CGFloat(degrees) + Self.stripMargin) * Self.pointsPerDegree
+                let isNamed = degrees % 45 == 0
+                context.setLineWidth(isNamed ? 2.4 : 1.4)
+                context.move(to: CGPoint(x: x, y: Self.bleed + 8))
+                context.addLine(to: CGPoint(x: x, y: Self.bleed + (isNamed ? 16 : 13)))
+                context.strokePath()
+                guard isNamed else { continue }
+                let name = Heading.cardinal(Double(degrees))
+                let label = Self.text(name, name == "N" ? 16 : 13, name == "N" ? .black : .bold)
+                label.draw(at: CGPoint(x: x - label.size().width / 2, y: Self.bleed + 26 - label.size().height / 2))
+            }
+        }
+        compassStrip = image
+        return (image, size)
+    }
+
+    private func makeCompassPointer() -> CGImage {
+        if let compassPointer { return compassPointer }
+        let image = glowing(size: CGSize(width: 56, height: 56), scale: scale) { _ in
+            UIColor.white.set()
+            let pointer = UIBezierPath()
+            pointer.move(to: CGPoint(x: 28, y: 33))
+            pointer.addLine(to: CGPoint(x: 23, y: 25))
+            pointer.addLine(to: CGPoint(x: 33, y: 25))
+            pointer.close()
+            pointer.fill()
+        }
+        compassPointer = image
+        return image
     }
 
     // MARK: Map (cached glowing static map + zero-copy buffer wrap + pre-rendered rotating arrow sprite)

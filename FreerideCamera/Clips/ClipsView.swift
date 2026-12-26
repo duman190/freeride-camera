@@ -1,47 +1,198 @@
+@preconcurrency import AVFoundation
 import AVKit
 import SwiftUI
 
 struct ClipsView: View {
+    let model: CameraModel
     @State private var clips: [Clip] = []
     @State private var loaded = false
-    @State private var pendingDelete: Clip?
+    @State private var path: [Clip] = []
+    @State private var isSelecting = false
+    @State private var selection = SwipeSelection<Clip.ID>()
+    /// Bytes on the phone per clip.
+    @State private var sizes: [Clip.ID: Int64] = [:]
+    @State private var pendingDelete: [Clip] = []
+
+    // For finding the video under the finger, and scrolling when it nears an edge.
+    @State private var gridFrame = CGRect.zero
+    @State private var visibleFrame = CGRect.zero
+    @State private var finger: CGPoint?
+    @State private var scrolledBy: CGFloat = 0
+    @State private var scrollPosition = ScrollPosition()
     let done: () -> Void
 
+    private static let spacing: CGFloat = 3
+    private var columns: Int { max(1, Int((gridFrame.width + Self.spacing) / (110 + Self.spacing))) }
+    private var selected: [Clip] { clips.filter { selection.ids.contains($0.id) } }
+
     var body: some View {
-        NavigationStack {
-            ScrollView {
-                LazyVGrid(columns: [GridItem(.adaptive(minimum: 110), spacing: 3)], spacing: 3) {
-                    ForEach(clips) { clip in
-                        NavigationLink(value: clip) { ClipThumbnail(clip: clip) }
-                            .accessibilityLabel(clip.title)
-                            .contextMenu {
-                                Button("Delete", systemImage: "trash", role: .destructive) { pendingDelete = clip }
-                            }
-                    }
-                }
-            }
+        NavigationStack(path: $path) {
+            grid
             .safeAreaInset(edge: .bottom) {
-                Text("Map data © [OpenStreetMap](https://www.openstreetmap.org/copyright) contributors · Weather by [Open-Meteo](https://open-meteo.com)")
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-                    .padding(8)
+                if !isSelecting {
+                    Text("Map data © [OpenStreetMap](https://www.openstreetmap.org/copyright) contributors · Heights: USGS and Natural Resources Canada · Weather by [Open-Meteo](https://open-meteo.com)")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                        .padding(8)
+                }
             }
             .overlay {
                 if loaded, clips.isEmpty {
                     ContentUnavailableView("No rides yet", systemImage: "video", description: Text("Your recordings appear here."))
                 }
             }
-            .navigationTitle("Rides")
+            .navigationTitle(title)
             .navigationBarTitleDisplayMode(.inline)
-            .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { done() } } }
+            .toolbar(isSelecting ? .hidden : .automatic, for: .tabBar)
+            .toolbar { buttons }
             .navigationDestination(for: Clip.self) { clip in
-                ClipPlayer(clip: clip) { Task { clips = await Clip.loadAll() } }
+                ClipPlayer(clip: clip, model: model) { Task { await load() } }
             }
-            .deleteConfirmation($pendingDelete) { Task { clips = await Clip.loadAll() } }
-            .task {
-                clips = await Clip.loadAll()
-                loaded = true
+            .task { await load() }
+            // Photos may have changed while another app was open.
+            .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in Task { await load() } }
+            .alert("FreerideCam", isPresented: Binding(get: { model.message != nil }, set: { if !$0 { model.message = nil } })) {
+                Button("OK") {}
+            } message: {
+                Text(model.message ?? "")
             }
+        }
+    }
+
+    private var grid: some View {
+        ScrollView {
+            LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: Self.spacing), count: columns), spacing: Self.spacing) {
+                ForEach(clips) { cell($0) }
+            }
+            .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { gridFrame = $0 }
+            .gesture(SwipeToSelect(sideways: false, action: swipe))
+            .gesture(SwipeToSelect(sideways: true, isEnabled: isSelecting, action: swipe))
+        }
+        .scrollPosition($scrollPosition)
+        .onScrollGeometryChange(for: CGFloat.self) { $0.contentOffset.y + $0.contentInsets.top } action: { scrolledBy = $1 }
+        .onGeometryChange(for: CGRect.self) { space in
+            let frame = space.frame(in: .global), insets = space.safeAreaInsets
+            return CGRect(x: frame.minX, y: frame.minY + insets.top, width: frame.width, height: frame.height - insets.top - insets.bottom)
+        } action: { visibleFrame = $0 }
+        .task(id: finger != nil) { await scrollAtEdges() }
+        .sensoryFeedback(.selection, trigger: selection.ids) { _, _ in finger != nil }
+    }
+
+    @ToolbarContentBuilder private var buttons: some ToolbarContent {
+        if isSelecting {
+            ToolbarItem(placement: .cancellationAction) {
+                let all = selection.ids.count == clips.count
+                Button(all ? "Deselect All" : "Select All") {
+                    for clip in clips where selection.ids.contains(clip.id) == all { selection.toggle(clip.id) }
+                }
+            }
+            ToolbarItem(placement: .confirmationAction) { Button("Cancel", action: stopSelecting) }
+            ToolbarItemGroup(placement: .bottomBar) {
+                Text(selected.compactMap { sizes[$0.id] }.reduce(0, +).formatted(.byteCount(style: .file)))
+                    .font(.subheadline.monospacedDigit())
+                    .fixedSize()
+                    .padding(.horizontal, 8)
+                Spacer()
+                Button("Delete", systemImage: "trash", role: .destructive) { $pendingDelete.ask(for: selected, onDelete: deleted) }
+                    .disabled(selection.ids.isEmpty)
+                    .deleteConfirmation($pendingDelete, onDelete: deleted)
+            }
+        } else {
+            if !clips.isEmpty {
+                ToolbarItem(placement: .cancellationAction) { Button("Select") { isSelecting = true } }
+            }
+            ToolbarItem(placement: .confirmationAction) { Button("Done") { done() } }
+        }
+    }
+
+    private var title: String {
+        guard isSelecting else { return "Rides" }
+        return selection.ids.isEmpty ? "Select Rides" : "\(selection.ids.count) Selected"
+    }
+
+    private func cell(_ clip: Clip) -> some View {
+        let isSelected = selection.ids.contains(clip.id)
+        return ClipThumbnail(clip: clip)
+            .overlay { if isSelected { Color.white.opacity(0.25) } }
+            .overlay(alignment: .bottomTrailing) {
+                if isSelecting {
+                    Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                        .font(.title3)
+                        .foregroundStyle(.white, isSelected ? Color.blue : .clear)
+                        .shadow(radius: 2)
+                        .padding(6)
+                }
+            }
+            .onTapGesture { if isSelecting { selection.toggle(clip.id) } else { path = [clip] } }
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(clip.title)
+            .accessibilityAddTraits(isSelected ? [.isButton, .isSelected] : .isButton)
+    }
+
+    private func load() async {
+        clips = await Clip.loadAll()
+        loaded = true
+        let clips = clips
+        sizes = await Task.detached(priority: .utility) {
+            Dictionary(uniqueKeysWithValues: clips.map { ($0.id, $0.size) })
+        }.value
+    }
+
+    private func deleted() {
+        stopSelecting()
+        Task { await load() }
+    }
+
+    private func stopSelecting() {
+        isSelecting = false
+        selection = SwipeSelection()
+    }
+
+    private func swipe(_ phase: SwipeToSelect.Phase, _ point: CGPoint) {
+        switch phase {
+        case .began:
+            guard let index = index(at: point), index < clips.count else { return }
+            isSelecting = true
+            selection.startSwipe(at: index, in: clips.map(\.id))
+            finger = point
+        case .moved:
+            guard finger != nil else { return }
+            finger = point
+            followFinger()
+        case .ended:
+            finger = nil
+            selection.endSwipe()
+        }
+    }
+
+    private func followFinger() {
+        guard let finger, let index = index(at: finger) else { return }
+        selection.continueSwipe(to: index, in: clips.map(\.id))
+    }
+
+    /// Counts on past the last video, so a swipe below it reaches it.
+    private func index(at point: CGPoint) -> Int? {
+        guard gridFrame.width > 0 else { return nil }
+        let width = (gridFrame.width + Self.spacing) / CGFloat(columns)
+        let height = (width - Self.spacing) * 4 / 3 + Self.spacing
+        let column = min(max(Int((point.x - gridFrame.minX) / width), 0), columns - 1)
+        return max(0, Int(((point.y - gridFrame.minY) / height).rounded(.down))) * columns + column
+    }
+
+    /// Keeps going while the finger rests near the top or bottom.
+    private func scrollAtEdges() async {
+        let edge: CGFloat = 70
+        while !Task.isCancelled, let finger {
+            let over = finger.y < visibleFrame.minY + edge ? finger.y - visibleFrame.minY - edge
+                : max(0, finger.y - visibleFrame.maxY + edge)
+            let furthest = max(0, gridFrame.height - visibleFrame.height)
+            let target = min(max(scrolledBy + min(max(over / edge, -1), 1) * 12, 0), furthest)
+            if over != 0, abs(target - scrolledBy) > 0.5 {
+                scrollPosition.scrollTo(y: target)
+                followFinger()
+            }
+            try? await Task.sleep(for: .milliseconds(16))
         }
     }
 }
@@ -70,6 +221,7 @@ private struct ClipThumbnail: View {
 /// Plays the clean video with the HUD drawn live on top, so the overlay switches instantly.
 private struct ClipPlayer: View {
     let clip: Clip
+    let model: CameraModel
     let onDelete: () -> Void
 
     @State private var player = AVPlayer()
@@ -78,9 +230,10 @@ private struct ClipPlayer: View {
     @State private var videoSize: CGSize?
     @State private var observer: Any?
     @State private var showsOverlay = true
-    @State private var isSaving = false
+    /// Its video is in the app instead of Photos: from an older version, or without access to Photos.
+    @State private var isLocal = false
     @State private var message: String?
-    @State private var pendingDelete: Clip?
+    @State private var pendingDelete: [Clip] = []
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
@@ -104,9 +257,9 @@ private struct ClipPlayer: View {
                     .toggleStyle(.button)
                     .disabled(timeline == nil)
                 Spacer()
-                Button(isSaving ? "Saving…" : "Save without overlay", action: save).disabled(isSaving)
+                exportButton
                 Spacer()
-                Button("Delete", systemImage: "trash", role: .destructive) { pendingDelete = clip }
+                Button("Delete", systemImage: "trash", role: .destructive) { $pendingDelete.ask(for: [clip], onDelete: deleted) }
             }
         }
         .task { await load() }
@@ -120,21 +273,54 @@ private struct ClipPlayer: View {
         } message: {
             Text(message ?? "")
         }
-        .deleteConfirmation($pendingDelete) {
-            onDelete()
-            dismiss()
+        .deleteConfirmation($pendingDelete, onDelete: deleted)
+        .onChange(of: isExporting) { _, isExporting in
+            if !isExporting, model.message == nil { message = "The video with the overlay is in Photos." }
         }
+    }
+
+    private var isExporting: Bool { model.exporting.contains(clip) }
+
+    @ViewBuilder private var exportButton: some View {
+        if isExporting {
+            let isFirst = model.exporting.first == clip
+            Text(isFirst ? "Adding overlay \(Int(model.exportProgress * 100))%" : "Waiting…").monospacedDigit().fixedSize()
+        } else if isLocal {
+            Menu("Export") {
+                Button("With overlay", systemImage: "speedometer") { model.exportOverlay(clip) }
+                    .disabled(timeline == nil)
+                Button("Move this video to Photos", systemImage: "photo") {
+                    Task {
+                        await model.moveToPhotos(clip)
+                        isLocal = clip.hasLocalVideo
+                        if !isLocal { message = "The video without the overlay is in Photos now, and no longer stored twice." }
+                    }
+                }
+            }
+        } else {
+            Button("Export with overlay") { model.exportOverlay(clip) }.disabled(timeline == nil)
+        }
+    }
+
+    private func deleted() {
+        onDelete()
+        dismiss()
     }
 
     private func load() async {
         guard videoSize == nil else { return }
-        let asset = AVURLAsset(url: clip.cleanVideo)
+        isLocal = clip.hasLocalVideo
+        let video: RideVideo
+        do { video = try await clip.video() } catch { return message = error.localizedDescription }
+        let asset = await video.playable()
+        let start = video.trim?.start.seconds ?? 0
         let timelineURL = clip.timelineFile
 
         // Load video track metadata and decode ride.json in parallel off the main thread.
         async let loadedSize: CGSize? = {
             guard let track = try? await asset.loadTracks(withMediaType: .video).first else { return nil }
-            return try? await track.load(.naturalSize)
+            guard let (size, turn) = try? await track.load(.naturalSize, .preferredTransform) else { return nil }
+            return HUDPlacement(transform: turn, size: size).uprightSize
         }()
         async let loadedTimeline: RideTimeline? = Task.detached(priority: .userInitiated) {
             guard let data = try? Data(contentsOf: timelineURL),
@@ -151,12 +337,12 @@ private struct ClipPlayer: View {
             videoSize = size
         }
         if let saved = await loadedTimeline {
-            engine.update(saved.entries[0].data)
+            var lastShown = saved.data(at: start) ?? saved.entries[0].data
+            engine.update(lastShown)
             timeline = saved
-            var lastShown = saved.entries[0].data
             observer = player.addPeriodicTimeObserver(
                 forInterval: CMTime(value: 1, timescale: 15), queue: .main) { [engine] time in
-                if let data = saved.data(at: time.seconds), data != lastShown {
+                if let data = saved.data(at: start + time.seconds), data != lastShown {
                     lastShown = data
                     engine.update(data)
                 }
@@ -165,34 +351,40 @@ private struct ClipPlayer: View {
         player.replaceCurrentItem(with: AVPlayerItem(asset: asset))
         player.play()
     }
+}
 
-    private func save() {
-        isSaving = true
-        Task {
-            do {
-                try await PhotoSaver.save(clip.cleanVideo)
-                message = "Saved to Photos without the overlay."
-            } catch {
-                message = error.localizedDescription
-            }
-            isSaving = false
+private extension Binding where Value == [Clip] {
+    /// Videos in Photos need no question here, because iOS asks by itself.
+    func ask(for clips: [Clip], onDelete: @escaping () -> Void) {
+        if PhotoLibrary.canRead, clips.allSatisfy({ $0.photoID != nil }) {
+            deleteClips(clips, then: onDelete)
+        } else {
+            wrappedValue = clips
         }
     }
 }
 
+private func deleteClips(_ clips: [Clip], then done: @escaping () -> Void) {
+    Task { @MainActor in
+        do { try await Clip.delete(clips) } catch { return }  // the user said no
+        done()
+    }
+}
+
 private extension View {
-    func deleteConfirmation(_ clip: Binding<Clip?>, onDelete: @escaping () -> Void) -> some View {
-        confirmationDialog("Delete this ride from FreerideCam?",
-                           isPresented: Binding(get: { clip.wrappedValue != nil }, set: { if !$0 { clip.wrappedValue = nil } }),
-                           titleVisibility: .visible, presenting: clip.wrappedValue) { item in
-            Button("Delete", role: .destructive) {
-                try? item.delete()
-                onDelete()
+    /// Asks when there is something in `clips`.
+    func deleteConfirmation(_ clips: Binding<[Clip]>, onDelete: @escaping () -> Void) -> some View {
+        let count = clips.wrappedValue.count
+        return confirmationDialog(count > 1 ? "Delete \(count) rides?" : "Delete this ride?",
+                                  isPresented: Binding(get: { !clips.wrappedValue.isEmpty }, set: { if !$0 { clips.wrappedValue = [] } }),
+                                  titleVisibility: .visible, presenting: clips.wrappedValue) { items in
+            Button(items.count > 1 ? "Delete \(items.count) Rides" : "Delete", role: .destructive) {
+                deleteClips(items, then: onDelete)
             }
-        } message: { item in
-            Text(item.isPending || FileManager.default.fileExists(atPath: item.overlayVideo.path)
-                 ? "This video isn't in Photos. Deleting it can't be undone."
-                 : "The clean copy and the ride data are removed for good. Videos already saved to Photos stay there.")
+        } message: { items in
+            let local = items.filter(\.hasLocalVideo).count
+            Text(local == items.count ? "The clean video and the ride data are removed for good. Videos with the overlay stay in Photos."
+                 : "\(local) of these are stored in the app and are removed for good. The others move to Recently Deleted in Photos.")
         }
     }
 }

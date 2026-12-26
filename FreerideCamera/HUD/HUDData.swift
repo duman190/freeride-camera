@@ -21,6 +21,8 @@ struct HUDData: Codable, Equatable {
     /// Whole degrees, 0..<360, true north when available.
     var heading: Int?
     var map: Map?
+    /// Degrees, straight down the fall line.
+    var slope: Int?
 }
 
 /// Saved rides name their resort; the map itself comes from the app.

@@ -317,13 +317,13 @@ final class DeviceCamera: NSObject, CameraSource, @unchecked Sendable {
 
     /// Of the output that records at the current quality.
     private var videoConnection: AVCaptureConnection? {
-        (state.quality.canRecordTwice ? videoOutput : movieOutput).connection(with: .video)
+        (state.quality.isHD ? videoOutput : movieOutput).connection(with: .video)
     }
 
     /// Only the outputs in use are attached, so the phone doesn't deliver 4K frames that nobody needs.
     private func attachOutputs(for quality: VideoQuality) {
         let live: [AVCaptureOutput] = [videoOutput, audioOutput]
-        let wanted = quality.canRecordTwice ? live : [movieOutput]
+        let wanted = quality.isHD ? live : [movieOutput]
         for output in session.outputs where !wanted.contains(output) { session.removeOutput(output) }
         for output in wanted where !session.outputs.contains(output) && session.canAddOutput(output) { session.addOutput(output) }
     }
@@ -346,7 +346,7 @@ final class DeviceCamera: NSObject, CameraSource, @unchecked Sendable {
         attachOutputs(for: quality)
 
         if let connection = videoConnection {
-            if !quality.canRecordTwice, movieOutput.availableVideoCodecTypes.contains(.hevc) {
+            if !quality.isHD, movieOutput.availableVideoCodecTypes.contains(.hevc) {
                 // Everything else is left to the system, as in the Camera app.
                 movieOutput.setOutputSettings([AVVideoCodecKey: AVVideoCodecType.hevc], for: connection)
             }

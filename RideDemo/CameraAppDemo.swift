@@ -36,14 +36,12 @@ final class CameraAppDemo: XCTestCase {
         XCTAssertTrue(app.buttons["Stop recording"].waitForExistence(timeout: 5))
         try await Task.sleep(for: .seconds(seconds))
         app.buttons["Stop recording"].tap()
-        let progress = app.staticTexts["Adding overlay…"]
-        _ = progress.waitForExistence(timeout: 5)
-        XCTAssertTrue(progress.waitForNonExistence(timeout: 90), "the overlay never finished")
+        try await Task.sleep(for: .seconds(3))
         XCTAssertFalse(app.alerts.firstMatch.exists)
         attach(app, "ours-after")
     }
 
-    /// 4K 60 with HDR off and on, then a selfie. The overlay is added to all three.
+    /// 4K 60 with HDR off and on, then a selfie.
     @MainActor func testHDRSwitch() async throws {
         let app = XCUIApplication()
         app.launch()
@@ -58,10 +56,7 @@ final class CameraAppDemo: XCTestCase {
             app.buttons["Record"].tap()
             try await Task.sleep(for: .seconds(6))
             app.buttons["Stop recording"].tap()
-            let progress = app.staticTexts["Adding overlay…"], started = Date.now
-            _ = progress.waitForExistence(timeout: 3)
-            XCTAssertTrue(progress.waitForNonExistence(timeout: 90), "the overlay never finished")
-            print("OVERLAY hdr \(hdr) selfie \(selfie) took \(Date.now.timeIntervalSince(started)) s")
+            try await Task.sleep(for: .seconds(3))
             XCTAssertFalse(app.alerts.firstMatch.exists)
         }
     }

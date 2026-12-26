@@ -5,14 +5,18 @@ import os
 
 /// Draws the overlay onto a clean video after recording using direct hardware decode -> Metal NV12 tile compositing ->
 /// native iPhone HEVC encode with zero-reencode audio passthrough.
-/// Used in 4K, where an iPhone can only write one video at a time without dropping frames.
 enum OverlayExporter {
-    static func export(_ clip: Clip) async throws {
+    /// `progress` runs from 0 to 1. Without `video` it takes the clip's own.
+    static func export(_ clip: Clip, video: RideVideo? = nil, progress: @escaping @Sendable (Double) -> Void = { _ in }) async throws {
         let timeline = try await Task.detached(priority: .userInitiated) {
             try JSONDecoder().decode(RideTimeline.self, from: Data(contentsOf: clip.timelineFile))
         }.value
 
-        let asset = AVURLAsset(url: clip.cleanVideo)
+        let source = if let video { video } else { try await clip.video() }
+        let asset = source.asset
+        let whole = CMTimeRange(start: .zero, duration: try await asset.load(.duration))
+        let trim = source.trim.map { $0.intersection(whole) }.flatMap { $0.isEmpty ? nil : $0 }
+        let (start, duration) = ((trim ?? whole).start.seconds, (trim ?? whole).duration.seconds)
         guard let videoTrack = try await asset.loadTracks(withMediaType: .video).first else {
             throw VideoRecorder.Failure.cannotWrite
         }
@@ -36,7 +40,8 @@ enum OverlayExporter {
         let pipeline = try Pipeline(
             asset: asset, videoTrack: videoTrack, audioTrack: audioTrack, audioFormatHint: audioFormatHint,
             naturalSize: naturalSize, preferredTransform: preferredTransform, fps: fps, bitRate: bitRate, isHDR: isHDR,
-            metadata: metadata, timeline: timeline, outputURL: partial)
+            metadata: metadata, timeline: timeline, trim: trim, outputURL: partial,
+            progress: { progress(duration > 0 ? min(1, ($0 - start) / duration) : 0) })
 
         do {
             try await withTaskCancellationHandler {
@@ -63,21 +68,27 @@ enum OverlayExporter {
         private let adaptor: AVAssetWriterInputPixelBufferAdaptor
         private let audioInput: AVAssetWriterInput?
         private let timeline: RideTimeline
+        private let trim: CMTimeRange?
+        private let progress: @Sendable (Double) -> Void
         private let renderer: HUDRenderer
         private let placement: HUDPlacement
         private let compositor = HUDCompositor()
         private let cancelled = OSAllocatedUnfairLock(initialState: false)
 
-        init(asset: AVURLAsset, videoTrack: AVAssetTrack, audioTrack: AVAssetTrack?,
+        init(asset: AVAsset, videoTrack: AVAssetTrack, audioTrack: AVAssetTrack?,
              audioFormatHint: CMFormatDescription?, naturalSize: CGSize, preferredTransform: CGAffineTransform,
-             fps: Int, bitRate: Int, isHDR: Bool, metadata: [AVMetadataItem], timeline: RideTimeline, outputURL: URL) throws {
+             fps: Int, bitRate: Int, isHDR: Bool, metadata: [AVMetadataItem], timeline: RideTimeline, trim: CMTimeRange?, outputURL: URL,
+             progress: @escaping @Sendable (Double) -> Void) throws {
+            self.progress = progress
             self.timeline = timeline
+            self.trim = trim
             // Apple's recorder stores the picture as the sensor sees it, with a note on how to turn it.
             placement = HUDPlacement(transform: preferredTransform, size: naturalSize)
             self.renderer = HUDRenderer(size: placement.uprightSize)
             let pixelFormat = isHDR ? kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
 
             reader = try AVAssetReader(asset: asset)
+            if let trim { reader.timeRange = trim }
             videoOutput = AVAssetReaderTrackOutput(track: videoTrack, outputSettings: [
                 kCVPixelBufferPixelFormatTypeKey as String: pixelFormat,
                 kCVPixelBufferIOSurfacePropertiesKey as String: [:],
@@ -142,7 +153,7 @@ enum OverlayExporter {
                 writer.cancelWriting()
                 throw reader.error ?? VideoRecorder.Failure.cannotWrite
             }
-            writer.startSession(atSourceTime: .zero)
+            writer.startSession(atSourceTime: trim?.start ?? .zero)
             do {
                 // Side by side, because the writer waits for both to keep them interleaved.
                 async let video: Void = onOwnQueue("overlay.export.video") { try self.copyVideo() }
@@ -156,6 +167,7 @@ enum OverlayExporter {
                 writer.cancelWriting()
                 throw error
             }
+            if let trim { writer.endSession(atSourceTime: trim.end) }
             await writer.finishWriting()
             guard writer.status == .completed else { throw writer.error ?? VideoRecorder.Failure.cannotWrite }
         }
@@ -195,6 +207,7 @@ enum OverlayExporter {
             // The GPU may not outlive the buffers it works on.
             defer { frames.forEach { $0.commands?.waitUntilCompleted() } }
 
+            var reported = 0.0
             func writeOldest() throws {
                 let frame = frames[0]
                 frame.commands?.waitUntilCompleted()
@@ -206,6 +219,10 @@ enum OverlayExporter {
                     throw writer.error ?? VideoRecorder.Failure.cannotWrite
                 }
                 frames.removeFirst()
+                if frame.time.seconds >= reported + 0.25 {
+                    reported = frame.time.seconds
+                    progress(reported)
+                }
             }
 
             var more = true

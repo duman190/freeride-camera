@@ -12,9 +12,8 @@ struct VideoQuality: Hashable, Codable {
 
     var longSide: Int { resolution == .hd ? 1920 : 3840 }
     var shortSide: Int { resolution == .hd ? 1080 : 2160 }
-    /// An iPhone 15 Pro encodes about one 4K 60 video in total, so in 4K only the clean video is written live.
-    /// The system's movie recorder writes it, in HDR: compressing 4K 60 frame by frame in the app loses about 1 in 20.
-    var canRecordTwice: Bool { resolution == .hd }
+    /// 4K is written by the system's movie recorder, in HDR: compressing 4K 60 frame by frame in the app loses about 1 in 20.
+    var isHD: Bool { resolution == .hd }
 }
 
 extension VideoQuality {
