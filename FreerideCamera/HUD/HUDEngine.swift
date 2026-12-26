@@ -84,15 +84,34 @@ final class HUDEngine: Sendable {
     }
 }
 
+/// How an upright HUD lies on a frame that is stored turned or mirrored.
+struct HUDPlacement {
+    /// Of the video as the viewer sees it.
+    let uprightSize: CGSize
+    /// From stored to upright pixels: quarter turns and mirroring only.
+    let transform: CGAffineTransform
+
+    init(transform: CGAffineTransform = .identity, size: CGSize) {
+        let shown = CGRect(origin: .zero, size: size).applying(transform)
+        uprightSize = shown.size
+        self.transform = transform.concatenating(CGAffineTransform(translationX: -shown.minX, y: -shown.minY))
+    }
+}
+
 /// Blends the HUD over camera/video frames directly in NV12 on the GPU via Metal (leaving ~88% of the frame bit-exact).
 /// Shares a single compiled Metal pipeline across the process so shader compilation happens at most once.
-/// Falls back cleanly to CoreImage if Metal is unavailable or the buffer isn't 8-bit NV12 video-range.
+/// Falls back cleanly to CoreImage if Metal is unavailable or the buffer isn't 8-bit (SDR) or 10-bit (HLG) NV12 video-range.
 final class HUDCompositor: @unchecked Sendable {
     private struct TileUniforms {
         var tileOrigin: SIMD2<Int32>
         var tileSize: SIMD2<Int32>
         var chromaStart: SIMD2<Int32>
         var videoSize: SIMD2<Int32>
+        /// Stored to upright pixels: `x * uprightX + y * uprightY + uprightOrigin`.
+        var uprightX: SIMD2<Int32>
+        var uprightY: SIMD2<Int32>
+        var uprightOrigin: SIMD2<Int32>
+        var isHDR: Int32
     }
 
     private struct SharedMetal: @unchecked Sendable {
@@ -152,24 +171,28 @@ final class HUDCompositor: @unchecked Sendable {
 
     /// Commits GPU compositing without blocking the caller, enabling Decoder -> Metal -> Encoder pipelining.
     /// Falls back to synchronous CoreImage and returns `nil` if Metal cannot handle the buffers.
-    func enqueue(_ hud: HUDFrame?, over source: CVPixelBuffer, into target: CVPixelBuffer) -> MTLCommandBuffer? {
+    func enqueue(_ hud: HUDFrame?, over source: CVPixelBuffer, into target: CVPixelBuffer,
+                 placement: HUDPlacement? = nil) -> MTLCommandBuffer? {
         let tiles = hud?.tiles ?? []
-        if let commandBuffer = encodeMetal(tiles: tiles, over: source, into: target) {
+        if let commandBuffer = encodeMetal(tiles: tiles, over: source, into: target, placement: placement) {
             commandBuffer.commit()
             if let cache = textureCache { CVMetalTextureCacheFlush(cache, 0) }
             return commandBuffer
         }
-        drawCoreImage(tiles, over: source, into: target)
+        drawCoreImage(tiles, over: source, into: target, placement: placement)
         return nil
     }
 
-    private func encodeMetal(tiles: [HUDTile], over source: CVPixelBuffer, into target: CVPixelBuffer) -> MTLCommandBuffer? {
+    private func encodeMetal(tiles: [HUDTile], over source: CVPixelBuffer, into target: CVPixelBuffer,
+                             placement: HUDPlacement? = nil) -> MTLCommandBuffer? {
         guard let metal = Self.sharedMetal,
               let cache = ensureTextureCache(for: metal.device),
-              CVPixelBufferGetPixelFormatType(source) == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
-              CVPixelBufferGetPixelFormatType(target) == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange else {
-            return nil
-        }
+              CVPixelBufferGetPixelFormatType(source) == CVPixelBufferGetPixelFormatType(target) else { return nil }
+        let isHDR = CVPixelBufferGetPixelFormatType(source) == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
+        guard isHDR || CVPixelBufferGetPixelFormatType(source) == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange else { return nil }
+        let lumaFormat: MTLPixelFormat = isHDR ? .r16Unorm : .r8Unorm
+        let chromaFormat: MTLPixelFormat = isHDR ? .rg16Unorm : .rg8Unorm
+        if isHDR { Self.tagHLG(target) }
         let width = CVPixelBufferGetWidth(source)
         let height = CVPixelBufferGetHeight(source)
         guard width == CVPixelBufferGetWidth(target), height == CVPixelBufferGetHeight(target) else { return nil }
@@ -179,10 +202,10 @@ final class HUDCompositor: @unchecked Sendable {
         let chromaW = CVPixelBufferGetWidthOfPlane(source, 1)
         let chromaH = CVPixelBufferGetHeightOfPlane(source, 1)
 
-        guard CVMetalTextureCacheCreateTextureFromImage(nil, cache, source, nil, .r8Unorm, width, height, 0, &srcYRef) == kCVReturnSuccess,
-              CVMetalTextureCacheCreateTextureFromImage(nil, cache, source, nil, .rg8Unorm, chromaW, chromaH, 1, &srcUVRef) == kCVReturnSuccess,
-              CVMetalTextureCacheCreateTextureFromImage(nil, cache, target, nil, .r8Unorm, width, height, 0, &dstYRef) == kCVReturnSuccess,
-              CVMetalTextureCacheCreateTextureFromImage(nil, cache, target, nil, .rg8Unorm, chromaW, chromaH, 1, &dstUVRef) == kCVReturnSuccess,
+        guard CVMetalTextureCacheCreateTextureFromImage(nil, cache, source, nil, lumaFormat, width, height, 0, &srcYRef) == kCVReturnSuccess,
+              CVMetalTextureCacheCreateTextureFromImage(nil, cache, source, nil, chromaFormat, chromaW, chromaH, 1, &srcUVRef) == kCVReturnSuccess,
+              CVMetalTextureCacheCreateTextureFromImage(nil, cache, target, nil, lumaFormat, width, height, 0, &dstYRef) == kCVReturnSuccess,
+              CVMetalTextureCacheCreateTextureFromImage(nil, cache, target, nil, chromaFormat, chromaW, chromaH, 1, &dstUVRef) == kCVReturnSuccess,
               let srcY = srcYRef.flatMap(CVMetalTextureGetTexture),
               let srcUV = srcUVRef.flatMap(CVMetalTextureGetTexture),
               let dstY = dstYRef.flatMap(CVMetalTextureGetTexture),
@@ -190,6 +213,8 @@ final class HUDCompositor: @unchecked Sendable {
               let commandBuffer = metal.queue.makeCommandBuffer() else {
             return nil
         }
+
+        let placement = placement ?? HUDPlacement(size: CGSize(width: width, height: height))
 
         // 1. Hardware DMA copy of the full NV12 planes (zero YUV->RGB->YUV loss on clean pixels).
         if let blit = commandBuffer.makeBlitCommandEncoder() {
@@ -221,14 +246,18 @@ final class HUDCompositor: @unchecked Sendable {
 
             for tile in tiles {
                 guard let tileTex = texture(for: tile.image, device: metal.device) else { continue }
-                let minX = Int(tile.frame.minX.rounded())
-                let minY = Int(tile.frame.minY.rounded())
                 let tw = tile.image.width
                 let th = tile.image.height
+                let origin = SIMD2<Int32>(Int32(tile.frame.minX.rounded()), Int32(tile.frame.minY.rounded()))
+                // Where the tile lies on the stored picture.
+                let place = placement.transform
+                let stored = CGRect(x: Int(origin.x), y: Int(origin.y), width: tw, height: th).applying(place.inverted())
+                let minX = Int(stored.minX.rounded()), minY = Int(stored.minY.rounded())
+                let maxX = Int(stored.maxX.rounded()), maxY = Int(stored.maxY.rounded())
                 let clampedMinX = max(0, minX)
                 let clampedMinY = max(0, minY)
-                let clampedMaxX = min(width, minX + tw)
-                let clampedMaxY = min(height, minY + th)
+                let clampedMaxX = min(width, maxX)
+                let clampedMaxY = min(height, maxY)
                 guard clampedMaxX > clampedMinX, clampedMaxY > clampedMinY else { continue }
 
                 let cxStart = clampedMinX / 2
@@ -240,10 +269,16 @@ final class HUDCompositor: @unchecked Sendable {
                 guard gridW > 0, gridH > 0 else { continue }
 
                 var uniforms = TileUniforms(
-                    tileOrigin: SIMD2<Int32>(Int32(minX), Int32(minY)),
+                    tileOrigin: origin,
                     tileSize: SIMD2<Int32>(Int32(tw), Int32(th)),
                     chromaStart: SIMD2<Int32>(Int32(cxStart), Int32(cyStart)),
-                    videoSize: SIMD2<Int32>(Int32(width), Int32(height))
+                    videoSize: SIMD2<Int32>(Int32(width), Int32(height)),
+                    uprightX: SIMD2<Int32>(Int32(place.a.rounded()), Int32(place.b.rounded())),
+                    uprightY: SIMD2<Int32>(Int32(place.c.rounded()), Int32(place.d.rounded())),
+                    // From pixel centre to pixel centre.
+                    uprightOrigin: SIMD2<Int32>(Int32((place.tx + (place.a + place.c - 1) / 2).rounded()),
+                                                Int32((place.ty + (place.b + place.d - 1) / 2).rounded())),
+                    isHDR: isHDR ? 1 : 0
                 )
                 compute.setTexture(tileTex, index: 4)
                 compute.setBytes(&uniforms, length: MemoryLayout<TileUniforms>.stride, index: 0)
@@ -315,15 +350,28 @@ final class HUDCompositor: @unchecked Sendable {
         return tex
     }
 
-    private func drawCoreImage(_ tiles: [HUDTile], over source: CVPixelBuffer, into target: CVPixelBuffer) {
+    private static func tagHLG(_ buffer: CVPixelBuffer) {
+        CVBufferSetAttachment(buffer, kCVImageBufferColorPrimariesKey, kCVImageBufferColorPrimaries_ITU_R_2020, .shouldPropagate)
+        CVBufferSetAttachment(buffer, kCVImageBufferTransferFunctionKey, kCVImageBufferTransferFunction_ITU_R_2100_HLG, .shouldPropagate)
+        CVBufferSetAttachment(buffer, kCVImageBufferYCbCrMatrixKey, kCVImageBufferYCbCrMatrix_ITU_R_2020, .shouldPropagate)
+    }
+
+    func drawCoreImage(_ tiles: [HUDTile], over source: CVPixelBuffer, into target: CVPixelBuffer, placement: HUDPlacement? = nil) {
         let context = fallbackContext ?? {
             let ctx = CIContext(options: [.cacheIntermediates: false, .name: "hud"])
             fallbackContext = ctx
             return ctx
         }()
         let base = CIImage(cvPixelBuffer: source)
-        let image = tiles.reduce(base) { $1.overlay.composited(over: $0) }
-        context.render(image, to: target, bounds: base.extent, colorSpace: colorSpace)
+        let isHDR = CVPixelBufferGetPixelFormatType(target) == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
+        if isHDR { Self.tagHLG(target) }
+        let placement = placement ?? HUDPlacement(size: base.extent.size)
+        // Core Image counts from the bottom, the placement from the top.
+        func flip(_ height: CGFloat) -> CGAffineTransform { CGAffineTransform(a: 1, b: 0, c: 0, d: -1, tx: 0, ty: height) }
+        let turn = flip(base.extent.height).concatenating(placement.transform).concatenating(flip(placement.uprightSize.height))
+        let image = tiles.reduce(base) { $1.overlay.transformed(by: turn.inverted()).composited(over: $0) }
+        context.render(image, to: target, bounds: base.extent,
+                       colorSpace: isHDR ? CGColorSpace(name: CGColorSpace.itur_2100_HLG) : colorSpace)
     }
 
     private static let shaderSource = """
@@ -335,7 +383,21 @@ final class HUDCompositor: @unchecked Sendable {
         int2 tileSize;
         int2 chromaStart;
         int2 videoSize;
+        int2 uprightX;
+        int2 uprightY;
+        int2 uprightOrigin;
+        int isHDR;
     };
+
+    // The HUD is sRGB. Its white becomes 500 nits, or 89% HLG: ordinary HDR white (203 nits) looks grey beside sunlit snow.
+    static float3 hudToHLG(float3 c) {
+        float3 l = select(pow((c + 0.055f) / 1.055f, 2.4f), c / 12.92f, c <= 0.04045f);
+        l = float3(dot(l, float3(0.6274f, 0.3293f, 0.0433f)),
+                   dot(l, float3(0.0691f, 0.9195f, 0.0114f)),
+                   dot(l, float3(0.0164f, 0.0880f, 0.8956f)));
+        l = pow(max(l, 0.0f) * 0.5f, 1.0f / 1.2f);
+        return select(0.17883277f * log(max(12.0f * l - 0.28466892f, 1e-6f)) + 0.55991073f, sqrt(3.0f * l), l <= 1.0f / 12.0f);
+    }
 
     kernel void compositeHUDTileNV12(
         texture2d<float, access::read> srcY [[texture(0)]],
@@ -361,7 +423,7 @@ final class HUDCompositor: @unchecked Sendable {
                 int idx = dy * 2 + dx;
                 int2 vp = basePx + int2(dx, dy);
                 px[idx] = vp;
-                int2 tp = vp - u.tileOrigin;
+                int2 tp = vp.x * u.uprightX + vp.y * u.uprightY + u.uprightOrigin - u.tileOrigin;
                 if (tp.x >= 0 && tp.y >= 0 && tp.x < u.tileSize.x && tp.y < u.tileSize.y) {
                     float4 sample = tileTex.read(uint2(tp));
                     s[idx] = sample;
@@ -379,8 +441,16 @@ final class HUDCompositor: @unchecked Sendable {
         }
 
         float2 cbcrNorm = srcUV.read(uint2(chromaPos)).rg;
-        float cb = (cbcrNorm.x - (128.0f / 255.0f)) * (255.0f / 224.0f);
-        float cr = (cbcrNorm.y - (128.0f / 255.0f)) * (255.0f / 224.0f);
+        bool hdr = u.isHDR != 0;
+        // 10-bit values sit in the upper bits of 16.
+        float full = hdr ? 65535.0f / 64.0f : 255.0f;
+        float black = hdr ? 64.0f : 16.0f, lumaRange = hdr ? 876.0f : 219.0f;
+        float grey = hdr ? 512.0f : 128.0f, chromaRange = hdr ? 896.0f : 224.0f;
+        // Red and blue weights of BT.2020 or BT.709.
+        float kr = hdr ? 0.2627f : 0.2126f, kb = hdr ? 0.0593f : 0.0722f, kg = 1.0f - kr - kb;
+        float crToR = 2.0f * (1.0f - kr), cbToB = 2.0f * (1.0f - kb);
+        float cb = (cbcrNorm.x * full - grey) / chromaRange;
+        float cr = (cbcrNorm.y * full - grey) / chromaRange;
 
         float3 avgRGB = float3(0.0f);
         float count = 0.0f;
@@ -391,19 +461,26 @@ final class HUDCompositor: @unchecked Sendable {
                 continue;
             }
             float yNorm = srcY.read(uint2(vp)).r;
-            float y = (yNorm - (16.0f / 255.0f)) * (255.0f / 219.0f);
+            float y = (yNorm * full - black) / lumaRange;
 
-            float3 dstRGB = saturate(float3(
-                y + 1.5748f * cr,
-                y - 0.187324f * cb - 0.468124f * cr,
-                y + 1.8556f * cb
-            ));
+            float3 dstRGB = float3(
+                y + crToR * cr,
+                y - (kb * cbToB * cb + kr * crToR * cr) / kg,
+                y + cbToB * cb
+            );
 
             float4 src = s[idx];
-            float3 outRGB = saturate(src.rgb + dstRGB * (1.0f - src.a));
+            if (hdr) {
+                // Highlights may exceed 100%, so nothing is clipped.
+                if (src.a > 0.001f) { src.rgb = hudToHLG(saturate(src.rgb / src.a)) * src.a; }
+            } else {
+                dstRGB = saturate(dstRGB);
+            }
+            float3 outRGB = src.rgb + dstRGB * (1.0f - src.a);
+            if (!hdr) { outRGB = saturate(outRGB); }
 
             if (src.a > 0.001f) {
-                float outY = (16.0f / 255.0f) + (219.0f / 255.0f) * (0.2126f * outRGB.r + 0.7152f * outRGB.g + 0.0722f * outRGB.b);
+                float outY = (black + lumaRange * dot(outRGB, float3(kr, kg, kb))) / full;
                 dstY.write(float4(outY, 0.0f, 0.0f, 1.0f), uint2(vp));
             }
 
@@ -413,8 +490,9 @@ final class HUDCompositor: @unchecked Sendable {
 
         if (count > 0.0f) {
             avgRGB /= count;
-            float outCb = (128.0f / 255.0f) + (224.0f / 255.0f) * (-0.114572f * avgRGB.r - 0.385428f * avgRGB.g + 0.5f * avgRGB.b);
-            float outCr = (128.0f / 255.0f) + (224.0f / 255.0f) * (0.5f * avgRGB.r - 0.454153f * avgRGB.g - 0.045847f * avgRGB.b);
+            float luma = dot(avgRGB, float3(kr, kg, kb));
+            float outCb = (grey + chromaRange * (avgRGB.b - luma) / cbToB) / full;
+            float outCr = (grey + chromaRange * (avgRGB.r - luma) / crToR) / full;
             dstUV.write(float4(outCb, outCr, 0.0f, 1.0f), uint2(chromaPos));
         }
     }

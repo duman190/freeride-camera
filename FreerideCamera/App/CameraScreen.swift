@@ -119,6 +119,13 @@ private struct ShutterRow: View {
                 VStack(spacing: 0) {
                     qualityButton(model.camera.quality.resolution.rawValue, "Resolution", turn: turn, model.toggleResolution)
                     qualityButton("\(model.camera.quality.fps)", "Frames per second", turn: turn, model.toggleFrameRate)
+                    if model.camera.quality.resolution == .uhd {
+                        let on = model.camera.quality.hdr
+                        qualityButton("HDR", "HDR", turn: turn, model.toggleHDR)
+                            .opacity(on ? 1 : 0.6)
+                            .overlay { if !on { Rectangle().fill(.white).frame(width: 34, height: 1.5).rotationEffect(turn).allowsHitTesting(false) } }
+                            .accessibilityValue(on ? "On" : "Off")
+                    }
                 }
                 Button(action: model.flip) {
                     Image(systemName: "arrow.triangle.2.circlepath")

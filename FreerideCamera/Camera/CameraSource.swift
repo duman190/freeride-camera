@@ -5,12 +5,25 @@ struct VideoQuality: Hashable, Codable {
     enum Resolution: String, Codable { case hd = "HD", uhd = "4K" }
     var resolution = Resolution.uhd
     var fps = 30
+    /// Films 4K in 10-bit HDR rather than 8-bit standard color. HD has no HDR but remembers the choice.
+    var hdr = true
+
+    var recordsHDR: Bool { hdr && resolution == .uhd }
 
     var longSide: Int { resolution == .hd ? 1920 : 3840 }
     var shortSide: Int { resolution == .hd ? 1080 : 2160 }
-    /// An iPhone 15 Pro encodes about one 4K 60 video in total. Two at 4K 30 already sit at that limit and
-    /// lose frames now and then, so in 4K only the clean video is written live.
+    /// An iPhone 15 Pro encodes about one 4K 60 video in total, so in 4K only the clean video is written live.
+    /// The system's movie recorder writes it, in HDR: compressing 4K 60 frame by frame in the app loses about 1 in 20.
     var canRecordTwice: Bool { resolution == .hd }
+}
+
+extension VideoQuality {
+    /// Settings saved before HDR existed lack it.
+    init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(resolution: try values.decode(Resolution.self, forKey: .resolution), fps: try values.decode(Int.self, forKey: .fps),
+                  hdr: try values.decodeIfPresent(Bool.self, forKey: .hdr) ?? true)
+    }
 }
 
 /// What the UI needs to know about the active camera.
@@ -49,6 +62,14 @@ protocol CameraSource: AnyObject, Sendable {
     var onInterruption: (() -> Void)? { get set }
     /// Safe to read from any queue (e.g. `mediaQueue` when preparing a recording).
     var recordingSettings: RecordingSettings { get }
+
+    /// Whether 4K goes through `startMovie` instead of `onVideo` and `onAudio`.
+    var hasMovieRecorder: Bool { get }
+    /// `onStart` gets the host time of the first frame. `onEnd` is called exactly once, also when the recording
+    /// ends by itself, with an error only if there is no usable file.
+    func startMovie(to url: URL, metadata: [AVMetadataItem],
+                    onStart: @escaping @Sendable (CMTime) -> Void, onEnd: @escaping @Sendable (Error?) -> Void)
+    func stopMovie()
 
     func start()
     func stop()

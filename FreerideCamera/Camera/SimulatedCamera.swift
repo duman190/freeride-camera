@@ -19,6 +19,12 @@ final class SimulatedCamera: CameraSource, @unchecked Sendable {
     var onZoom: ((CGFloat) -> Void)?
     var onInterruption: (() -> Void)?
     let recordingSettings = RecordingSettings(video: nil, audio: nil)
+    let hasMovieRecorder = false
+    func startMovie(to url: URL, metadata: [AVMetadataItem],
+                    onStart: @escaping @Sendable (CMTime) -> Void, onEnd: @escaping @Sendable (Error?) -> Void) {
+        onEnd(VideoRecorder.Failure.cannotWrite)
+    }
+    func stopMovie() {}
 
     private let context = CIContext()
     private let picture: CIImage
@@ -37,8 +43,9 @@ final class SimulatedCamera: CameraSource, @unchecked Sendable {
         state = CameraState(
             zoomOptions: factors.map { ZoomOption(display: $0 / 2, factor: $0) }, zoom: 2, maxZoom: 30,
             displayMultiplier: 0.5, quality: quality,
-            supportedQualities: [.init(resolution: .hd, fps: 30), .init(resolution: .hd, fps: 60),
-                                 .init(resolution: .uhd, fps: 30), .init(resolution: .uhd, fps: 60)],
+            supportedQualities: [true, false].flatMap { hdr in
+                [VideoQuality.Resolution.hd, .uhd].flatMap { size in [30, 60].map { VideoQuality(resolution: size, fps: $0, hdr: hdr) } }
+            },
             screenRotation: Self.environment["SIM_ROTATION"].flatMap(Int.init) ?? 0)
         previewLayer.contentsGravity = .resizeAspectFill
         previewLayer.masksToBounds = true

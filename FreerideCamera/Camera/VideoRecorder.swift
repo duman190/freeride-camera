@@ -30,8 +30,13 @@ final class VideoRecorder: @unchecked Sendable {
 
     /// Matches Apple's native iPhone Camera HEVC encoding settings (codec `hvc1`, Main Profile, B-frames,
     /// Open GOP, scene-adaptive VBR QP bounds, and native bitrates) when `recommended` isn't available.
-    static func hevcOutputSettings(size: CGSize, fps: Int, realTime: Bool, recommended: [String: Any]?) -> [String: Any] {
-        let colorProperties: [String: Any] = [
+    static func hevcOutputSettings(size: CGSize, fps: Int, realTime: Bool, recommended: [String: Any]?,
+                                   bitRate wanted: Int? = nil, hdr: Bool = false) -> [String: Any] {
+        let colorProperties: [String: Any] = hdr ? [
+            AVVideoColorPrimariesKey: AVVideoColorPrimaries_ITU_R_2020,
+            AVVideoTransferFunctionKey: AVVideoTransferFunction_ITU_R_2100_HLG,
+            AVVideoYCbCrMatrixKey: AVVideoYCbCrMatrix_ITU_R_2020,
+        ] : [
             AVVideoColorPrimariesKey: AVVideoColorPrimaries_ITU_R_709_2,
             AVVideoTransferFunctionKey: AVVideoTransferFunction_ITU_R_709_2,
             AVVideoYCbCrMatrixKey: AVVideoYCbCrMatrix_ITU_R_709_2,
@@ -48,7 +53,7 @@ final class VideoRecorder: @unchecked Sendable {
         //   1080p 30:  7.65 Mbps | 1080p 60: 11.65 Mbps
         //   4K    30: 22.50 Mbps | 4K    60: 47.85 Mbps
         let pixels = Int(size.width * size.height)
-        let bitRate: Int = {
+        let bitRate: Int = wanted ?? {
             if pixels >= 3840 * 2160 {
                 return fps >= 50 ? 47_850_000 : 22_500_000
             } else if pixels >= 1920 * 1080 {
@@ -63,7 +68,7 @@ final class VideoRecorder: @unchecked Sendable {
             AVVideoExpectedSourceFrameRateKey: fps,
             AVVideoMaxKeyFrameIntervalDurationKey: 1.0,
             AVVideoAllowFrameReorderingKey: true,
-            AVVideoProfileLevelKey: kVTProfileLevel_HEVC_Main_AutoLevel,
+            AVVideoProfileLevelKey: hdr ? kVTProfileLevel_HEVC_Main10_AutoLevel : kVTProfileLevel_HEVC_Main_AutoLevel,
         ]
         #if !targetEnvironment(simulator)
         compression[kVTCompressionPropertyKey_RealTime as String] = realTime
@@ -170,7 +175,7 @@ final class VideoRecorder: @unchecked Sendable {
     private static let isoFormatterLock = NSLock()
     private static let isoFormatter = ISO8601DateFormatter()
 
-    private static func metadata(_ location: CLLocation?) -> [AVMetadataItem] {
+    static func metadata(_ location: CLLocation?) -> [AVMetadataItem] {
         func item(_ identifier: AVMetadataIdentifier, _ value: String) -> AVMetadataItem {
             let item = AVMutableMetadataItem()
             item.identifier = identifier

@@ -1,6 +1,6 @@
 # Test results, 2026-12-25
 
-## Unit tests: 32 of 32 passed
+## Unit tests: 36 of 36 passed
 
 iPhone 17 Pro simulator, iOS 26.3.
 
@@ -22,6 +22,10 @@ iPhone 17 Pro simulator, iOS 26.3.
 | HistoryTests.testHistorySurvivesRelaunchAndDeletes | passed |
 | HistoryTests.testLiftsAndWaitingAreLeftOut | passed |
 | HistoryTests.testTrailsAreSplitAndCrossingsIgnored | passed |
+| PlacementTests.testHDRChoiceIsRememberedAndOldSettingsStillLoad | passed |
+| PlacementTests.testOverlayGlowsInHDR | passed |
+| PlacementTests.testOverlayIsUprightOnTurnedAndMirroredVideo | passed |
+| PlacementTests.testTurnedHDRVideoKeepsItsFormat | passed |
 | RecorderTests.testHUDIsBurnedIntoTheVideo | passed |
 | RecorderTests.testStoppingWithoutFramesFails | passed |
 | ResortTests.testDetection | passed |
@@ -56,21 +60,36 @@ Bugs it found:
 
 | Bug | Cause | Fix | Checked on the iPhone |
 | --- | --- | --- | --- |
-| 4K 60 lost about half its frames | Slow encoder mode, and two 4K 60 videos at once is too much | Fast mode; in 4K the overlay is added after recording | No frames lost in the final 4K 60 and 4K 30 clips, front and rear; overlays finished in 1 to 13 s and the app reported no save errors |
-| Selfie video repeated a strip at the edge | The camera's stabilization at 4K 60 | No selfie stabilization at 4K 60 | 0 of 6 clips with it off, 0 of 6 at 30 fps; 7 clips with it on had it |
+| 4K 60 lost about half its frames | Slow encoder mode, and two 4K 60 videos at once is too much | In 4K the overlay is added after recording | No frames lost, see the comparison below |
+| Selfie video repeated a strip at the edge | The camera's stabilization at 4K 60, when the app wrote the frames itself | Apple's movie recorder | Stabilization is on again; see below |
 | Saved selfies weren't mirrored | Not set | Mirrored like the preview | Yes, confirmed by the phone's owner |
 | Altitude jumped after launch | Inaccurate first GPS fixes | Hidden until three accurate fixes agree | One launch: `--` for the first seconds of recording, then 4,705 ft, settling at 4,713 |
 
-Final run, 4 clips (rear and front, at 4K 30 and 4K 60): no frame gaps and no repeated strip. Both fake GPS rides passed again on the same build.
+Correction: checks before the comparison below only noticed gaps over 50 ms, so they missed single lost frames at 60 fps. They also ran while Xcode recorded the phone's screen, which uses the same video encoder and made every app lose frames.
 
 ## After the performance rewrite (commit 279992b)
 
 | Check | Result |
 | --- | --- |
-| Recording on the iPhone, 4K 30 and 60, both cameras | No frame gaps and no repeated strip in 4 clips |
+| Recording on the iPhone, 4K 30 and 60, both cameras | No gap over 50 ms and no repeated strip in 4 clips; see the correction above |
 | Resort and run lookup against the older code, 32,400 points | 18 differed, all on stretches shared by two runs; the older choice is back |
 | GPU overlay drawing against Core Image | No visible difference |
 | Starting a recording while an overlay is being made | **Crashed the app.** The export loop is rewritten; stopping it at 8 different moments and then finishing keeps every frame and all sound |
+
+## Compared with Apple's Camera app
+
+iPhone 15 Pro Max, rear camera, 4K 60, indoors, 8 to 13 seconds each, screen recording off. Every frame is counted. The views differ a little, so data rates are approximate.
+
+| Recording | Frames lost | Data rate | Color |
+| --- | --- | --- | --- |
+| Apple's Camera app | 0 of 775 | 81 Mbps | 8-bit standard |
+| FreerideCam, HDR off | 0 of 506 | 81 Mbps | 8-bit standard |
+| FreerideCam, HDR on | 0 of 506 and 0 of 817 | 97 and 101 Mbps | 10-bit HDR, Dolby Vision |
+| FreerideCam before, frames written by the app | 0 of 490 | 86 Mbps | 8-bit standard |
+
+Selfies at 4K 60 with stabilization: the old way showed the repeated strip in at least 45 of 78 checked frames, Apple's recorder in 0 of 252 (3 clips).
+
+The overlay version keeps every frame, the color format and about the same data rate as the original. Overlays took about 10 s for 6 s of 4K 60 on a warm phone.
 
 ## History
 

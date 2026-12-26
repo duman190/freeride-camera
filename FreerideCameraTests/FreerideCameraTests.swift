@@ -516,7 +516,6 @@ final class ExportTests: XCTestCase {
         XCTAssertEqual(madeFrames, cleanFrames, "every frame, at its own time")
         let cleanAudio = try await Self.samples(.audio, in: clean), madeAudio = try await Self.samples(.audio, in: made)
         XCTAssertGreaterThan(cleanAudio.count, 50)
-        print("SOUND", cleanAudio.count, madeAudio.count, cleanAudio.prefix(3), madeAudio.prefix(3), cleanAudio.suffix(2), madeAudio.suffix(2))
         XCTAssertEqual(madeAudio, cleanAudio, "all of the sound, in step")
     }
 
@@ -550,5 +549,149 @@ final class ExportTests: XCTestCase {
                                                              sampleCount: count, presentationTimeStamp: CMTime(value: CMTimeValue(frame * count), timescale: 44100),
                                                              packetDescriptions: nil, sampleBufferOut: &sample)
         return try XCTUnwrap(sample)
+    }
+}
+
+/// Apple's recorder stores 4K turned, mirrored and in HDR. The overlay has to come out upright and in the right colors.
+final class PlacementTests: XCTestCase {
+    private let long = 1920, short = 1080
+
+    private func buffer(_ width: Int, _ height: Int, _ format: OSType) throws -> CVPixelBuffer {
+        var made: CVPixelBuffer?
+        CVPixelBufferCreate(nil, width, height, format, [kCVPixelBufferIOSurfacePropertiesKey: [:], kCVPixelBufferMetalCompatibilityKey: true] as CFDictionary, &made)
+        return try XCTUnwrap(made)
+    }
+
+    /// Plain snow, so any difference comes from the HUD.
+    private func snow(_ width: Int, _ height: Int, hdr: Bool) throws -> CVPixelBuffer {
+        let made = try buffer(width, height, hdr ? kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange)
+        CVPixelBufferLockBaseAddress(made, [])
+        for plane in 0..<2 {
+            let base = CVPixelBufferGetBaseAddressOfPlane(made, plane)!
+            let bytes = CVPixelBufferGetBytesPerRowOfPlane(made, plane) * CVPixelBufferGetHeightOfPlane(made, plane)
+            if hdr {
+                let value = UInt16(plane == 0 ? 640 : 512) << 6
+                base.bindMemory(to: UInt16.self, capacity: bytes / 2).update(repeating: value, count: bytes / 2)
+            } else {
+                memset(base, plane == 0 ? 180 : 128, bytes)
+            }
+        }
+        CVPixelBufferUnlockBaseAddress(made, [])
+        if hdr {
+            CVBufferSetAttachment(made, kCVImageBufferColorPrimariesKey, kCVImageBufferColorPrimaries_ITU_R_2020, .shouldPropagate)
+            CVBufferSetAttachment(made, kCVImageBufferTransferFunctionKey, kCVImageBufferTransferFunction_ITU_R_2100_HLG, .shouldPropagate)
+            CVBufferSetAttachment(made, kCVImageBufferYCbCrMatrixKey, kCVImageBufferYCbCrMatrix_ITU_R_2020, .shouldPropagate)
+        }
+        return made
+    }
+
+    /// Brightness from 0 to 1, read in stored order.
+    private func luma(_ buffer: CVPixelBuffer) -> (Int, Int) -> Double {
+        CVPixelBufferLockBaseAddress(buffer, .readOnly)
+        defer { CVPixelBufferUnlockBaseAddress(buffer, .readOnly) }
+        let row = CVPixelBufferGetBytesPerRowOfPlane(buffer, 0), height = CVPixelBufferGetHeight(buffer)
+        let data = Data(bytes: CVPixelBufferGetBaseAddressOfPlane(buffer, 0)!, count: row * height)
+        if CVPixelBufferGetPixelFormatType(buffer) == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange {
+            return { x, y in Double((Int(data[y * row + x * 2]) | Int(data[y * row + x * 2 + 1]) << 8) >> 6) / 1023 }
+        }
+        return { x, y in Double(data[y * row + x]) / 255 }
+    }
+
+    private func draw(_ hud: HUDFrame, on source: CVPixelBuffer, _ placement: HUDPlacement) throws -> CVPixelBuffer {
+        let target = try buffer(CVPixelBufferGetWidth(source), CVPixelBufferGetHeight(source), CVPixelBufferGetPixelFormatType(source))
+        let commands = try XCTUnwrap(HUDCompositor().enqueue(hud, over: source, into: target, placement: placement), "drawn on the GPU")
+        commands.waitUntilCompleted()
+        XCTAssertEqual(commands.status, .completed)
+        return target
+    }
+
+    func testOverlayIsUprightOnTurnedAndMirroredVideo() throws {
+        let hud = HUDRenderer(size: CGSize(width: short, height: long)).render(try HUDTests.sample())
+        let expected = luma(try draw(hud, on: try snow(short, long, hdr: false), HUDPlacement(size: CGSize(width: short, height: long))))
+        let w = CGFloat(long), h = CGFloat(short)
+        let transforms: [String: CGAffineTransform] = [
+            "right": CGAffineTransform(a: 0, b: 1, c: -1, d: 0, tx: h, ty: 0),
+            "left": CGAffineTransform(a: 0, b: -1, c: 1, d: 0, tx: 0, ty: w),
+            "mirrored right": CGAffineTransform(a: 0, b: 1, c: 1, d: 0, tx: 0, ty: 0),
+            "mirrored left, not moved back": CGAffineTransform(a: 0, b: -1, c: -1, d: 0, tx: 0, ty: 0),
+        ]
+        for (name, transform) in transforms {
+            let place = HUDPlacement(transform: transform, size: CGSize(width: long, height: short))
+            XCTAssertEqual(place.uprightSize, CGSize(width: short, height: long), name)
+            let stored = luma(try draw(hud, on: try snow(long, short, hdr: false), place))
+            var different = 0, drawn = 0
+            for y in stride(from: 0, to: short, by: 3) {
+                for x in stride(from: 0, to: long, by: 3) {
+                    let up = CGPoint(x: Double(x) + 0.5, y: Double(y) + 0.5).applying(place.transform)
+                    let wanted = expected(Int(up.x), Int(up.y))
+                    if abs(wanted - 180.0 / 255) > 0.02 { drawn += 1 }
+                    if abs(stored(x, y) - wanted) > 0.012 { different += 1 }
+                }
+            }
+            XCTAssertGreaterThan(drawn, 2000, name)
+            XCTAssertEqual(different, 0, name)
+        }
+    }
+
+    func testOverlayGlowsInHDR() throws {
+        let size = CGSize(width: short, height: long)
+        let hud = HUDRenderer(size: size).render(try HUDTests.sample())
+        let source = try snow(short, long, hdr: true)
+        let gpu = luma(try draw(hud, on: source, HUDPlacement(size: size)))
+        var brightest = 0.0
+        for y in stride(from: 0, to: long, by: 2) {
+            for x in stride(from: 0, to: short, by: 2) { brightest = max(brightest, gpu(x, y)) }
+        }
+        XCTAssertEqual(brightest, (64 + 876 * 0.893) / 1023, accuracy: 0.01, "500 nits, brighter than sunlit snow around it")
+        XCTAssertEqual(gpu(short / 2, long / 2), 640.0 / 1023, accuracy: 0.001, "the picture itself is untouched")
+    }
+
+    func testHDRChoiceIsRememberedAndOldSettingsStillLoad() throws {
+        let old = try JSONDecoder().decode(VideoQuality.self, from: Data(#"{"resolution":"4K","fps":60}"#.utf8))
+        XCTAssertEqual(old, VideoQuality(resolution: .uhd, fps: 60, hdr: true))
+        let off = VideoQuality(resolution: .uhd, fps: 60, hdr: false)
+        XCTAssertEqual(try JSONDecoder().decode(VideoQuality.self, from: JSONEncoder().encode(off)), off)
+        XCTAssertFalse(VideoQuality(resolution: .hd, fps: 30, hdr: true).recordsHDR)
+    }
+
+    func testTurnedHDRVideoKeepsItsFormat() async throws {
+        try? Clip.create(at: Date(timeIntervalSince1970: 2000)).delete()
+        let clip = try Clip.create(at: Date(timeIntervalSince1970: 2000))
+        defer { try? clip.delete() }
+        let transform = CGAffineTransform(a: 0, b: 1, c: -1, d: 0, tx: CGFloat(short), ty: 0)
+        let writer = try AVAssetWriter(outputURL: clip.cleanVideo, fileType: .mov)
+        let input = AVAssetWriterInput(mediaType: .video, outputSettings: VideoRecorder.hevcOutputSettings(
+            size: CGSize(width: long, height: short), fps: 30, realTime: false, recommended: nil, hdr: true))
+        input.transform = transform
+        let adaptor = AVAssetWriterInputPixelBufferAdaptor(assetWriterInput: input, sourcePixelBufferAttributes: nil)
+        writer.add(input)
+        XCTAssertTrue(writer.startWriting())
+        writer.startSession(atSourceTime: .zero)
+        let picture = try snow(long, short, hdr: true)
+        for frame in 0..<20 {
+            while !input.isReadyForMoreMediaData { try await Task.sleep(for: .milliseconds(5)) }
+            XCTAssertTrue(adaptor.append(picture, withPresentationTime: CMTime(value: CMTimeValue(frame), timescale: 30)))
+        }
+        input.markAsFinished()
+        await writer.finishWriting()
+        var timeline = RideTimeline()
+        timeline.record(try HUDTests.sample(), at: 0)
+        try JSONEncoder().encode(timeline).write(to: clip.timelineFile)
+
+        try await OverlayExporter.export(clip)
+        let track = try await AVURLAsset(url: clip.overlayVideo).loadTracks(withMediaType: .video)[0]
+        let (made, formats, kinds) = try await track.load(.preferredTransform, .formatDescriptions, .mediaCharacteristics)
+        XCTAssertEqual(made, transform)
+        XCTAssertTrue(kinds.contains(.containsHDRVideo))
+        XCTAssertEqual(CMFormatDescriptionGetExtension(formats[0], extensionKey: kCMFormatDescriptionExtension_TransferFunction) as? String,
+                       kCMFormatDescriptionTransferFunction_ITU_R_2100_HLG as String)
+        let generator = AVAssetImageGenerator(asset: AVURLAsset(url: clip.overlayVideo))
+        generator.appliesPreferredTrackTransform = true
+        let image = try await generator.image(at: .zero).image
+        XCTAssertEqual(image.width, short)
+        let shot = XCTAttachment(image: UIImage(cgImage: image))
+        shot.name = "hdr"
+        shot.lifetime = .keepAlways
+        add(shot)
     }
 }

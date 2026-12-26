@@ -18,6 +18,11 @@ enum OverlayExporter {
         }
         let naturalSize = try await videoTrack.load(.naturalSize)
         let preferredTransform = try await videoTrack.load(.preferredTransform)
+        // As sharp and as large as the original.
+        let bitRate = try await Int(videoTrack.load(.estimatedDataRate))
+        let format = try await videoTrack.load(.formatDescriptions).first
+        let transfer = format.flatMap { CMFormatDescriptionGetExtension($0, extensionKey: kCMFormatDescriptionExtension_TransferFunction) }
+        let isHDR = transfer as? String == kCMFormatDescriptionTransferFunction_ITU_R_2100_HLG as String
         let nominalFPS = try await videoTrack.load(.nominalFrameRate)
         let metadata = try await asset.load(.metadata)
         let audioTrack = try? await asset.loadTracks(withMediaType: .audio).first
@@ -30,7 +35,7 @@ enum OverlayExporter {
 
         let pipeline = try Pipeline(
             asset: asset, videoTrack: videoTrack, audioTrack: audioTrack, audioFormatHint: audioFormatHint,
-            naturalSize: naturalSize, preferredTransform: preferredTransform, fps: fps,
+            naturalSize: naturalSize, preferredTransform: preferredTransform, fps: fps, bitRate: bitRate, isHDR: isHDR,
             metadata: metadata, timeline: timeline, outputURL: partial)
 
         do {
@@ -59,18 +64,22 @@ enum OverlayExporter {
         private let audioInput: AVAssetWriterInput?
         private let timeline: RideTimeline
         private let renderer: HUDRenderer
+        private let placement: HUDPlacement
         private let compositor = HUDCompositor()
         private let cancelled = OSAllocatedUnfairLock(initialState: false)
 
         init(asset: AVURLAsset, videoTrack: AVAssetTrack, audioTrack: AVAssetTrack?,
              audioFormatHint: CMFormatDescription?, naturalSize: CGSize, preferredTransform: CGAffineTransform,
-             fps: Int, metadata: [AVMetadataItem], timeline: RideTimeline, outputURL: URL) throws {
+             fps: Int, bitRate: Int, isHDR: Bool, metadata: [AVMetadataItem], timeline: RideTimeline, outputURL: URL) throws {
             self.timeline = timeline
-            self.renderer = HUDRenderer(size: naturalSize)
+            // Apple's recorder stores the picture as the sensor sees it, with a note on how to turn it.
+            placement = HUDPlacement(transform: preferredTransform, size: naturalSize)
+            self.renderer = HUDRenderer(size: placement.uprightSize)
+            let pixelFormat = isHDR ? kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
 
             reader = try AVAssetReader(asset: asset)
             videoOutput = AVAssetReaderTrackOutput(track: videoTrack, outputSettings: [
-                kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+                kCVPixelBufferPixelFormatTypeKey as String: pixelFormat,
                 kCVPixelBufferIOSurfacePropertiesKey as String: [:],
                 kCVPixelBufferMetalCompatibilityKey as String: true,
             ])
@@ -92,12 +101,13 @@ enum OverlayExporter {
             writer = try AVAssetWriter(outputURL: outputURL, fileType: .mov)
             writer.metadata = metadata
 
-            let videoSettings = VideoRecorder.hevcOutputSettings(size: naturalSize, fps: fps, realTime: false, recommended: nil)
+            let videoSettings = VideoRecorder.hevcOutputSettings(size: naturalSize, fps: fps, realTime: false, recommended: nil,
+                                                                 bitRate: bitRate > 1_000_000 ? bitRate : nil, hdr: isHDR)
             videoInput = AVAssetWriterInput(mediaType: .video, outputSettings: videoSettings)
             videoInput.expectsMediaDataInRealTime = false
             videoInput.transform = preferredTransform
             adaptor = AVAssetWriterInputPixelBufferAdaptor(assetWriterInput: videoInput, sourcePixelBufferAttributes: [
-                kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+                kCVPixelBufferPixelFormatTypeKey as String: pixelFormat,
                 kCVPixelBufferWidthKey as String: Int(naturalSize.width),
                 kCVPixelBufferHeightKey as String: Int(naturalSize.height),
                 kCVPixelBufferIOSurfacePropertiesKey as String: [:],
@@ -211,7 +221,7 @@ enum OverlayExporter {
                     let time = CMSampleBufferGetPresentationTimeStamp(sample)
                     let hud = timeline.data(at: time.seconds).map { renderer.render($0) }
                     frames.append(Frame(source: sample, target: target, time: time,
-                                        commands: compositor.enqueue(hud, over: source, into: target)))
+                                        commands: compositor.enqueue(hud, over: source, into: target, placement: placement)))
                     if frames.count >= 3 { try writeOldest() }
                 }
             }

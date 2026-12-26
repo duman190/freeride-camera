@@ -25,6 +25,25 @@ final class RecordingDemo: XCTestCase {
         }
     }
 
+    /// HD takes another path through the app than 4K, so switch there and back.
+    @MainActor func testHDBothCameras() async throws {
+        let app = XCUIApplication()
+        app.launch()
+        XCTAssertTrue(app.buttons["Record"].waitForExistence(timeout: 15))
+        try await Task.sleep(for: .seconds(2))
+        app.buttons["Resolution"].tap()
+        try await Task.sleep(for: .seconds(2))
+        XCTAssertEqual(app.buttons["Resolution"].value as? String, "HD")
+        XCTAssertFalse(app.buttons["HDR"].exists)
+        try await record(app, zooms: ["1x zoom"])
+        app.buttons["Switch camera"].tap()
+        try await Task.sleep(for: .seconds(3))
+        try await record(app, zooms: ["1x zoom"])
+        app.buttons["Resolution"].tap()
+        try await Task.sleep(for: .seconds(2))
+        XCTAssertEqual(app.buttons["Resolution"].value as? String, "4K")
+    }
+
     @MainActor private func setFrameRate(_ app: XCUIApplication, _ fps: String) async throws {
         let button = app.buttons["Frames per second"]
         if button.value as? String != fps { button.tap() }

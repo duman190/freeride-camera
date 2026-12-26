@@ -30,6 +30,7 @@ final class CameraModel {
     /// Read and written on the media queue only.
     private final class RecorderBox: @unchecked Sendable {
         var current: RideRecorder?
+        var movie: MovieRide?
     }
 
     private nonisolated static let qualityKey = "quality"
@@ -115,12 +116,15 @@ final class CameraModel {
     }
 
     func toggleResolution() { change { $0.resolution = $0.resolution == .hd ? .uhd : .hd } }
+    func toggleHDR() { change { $0.hdr.toggle() } }
     func toggleFrameRate() { change { $0.fps = $0.fps == 30 ? 60 : 30 } }
 
     private func change(_ edit: (inout VideoQuality) -> Void) {
         guard !isRecording else { return }
         var quality = camera.quality
         edit(&quality)
+        // A camera without HDR still films in 4K.
+        if !camera.supportedQualities.contains(quality), quality.recordsHDR { quality.hdr = false }
         guard camera.supportedQualities.contains(quality) else { return }
         lightImpact.impactOccurred()
         // Optimistic UI update so the resolution/fps label reacts on the very next frame.
@@ -152,9 +156,17 @@ final class CameraModel {
         let source = source
         let compositor = compositor
         let recorderBox = recorder
+        let hud = hud
+        let usesMovieRecorder = source.hasMovieRecorder && !quality.canRecordTwice
 
         source.mediaQueue.async {
             do {
+                if usesMovieRecorder {
+                    recorderBox.movie = MovieRide(
+                        clip: try Clip.create(), source: source, location: location, data: { hud.currentData },
+                        endedEarly: { Task { @MainActor [weak self] in self?.stopRecording() } })
+                    return
+                }
                 let settings = source.recordingSettings
                 let new = try RideRecorder(
                     clip: Clip.create(), size: size, fps: quality.fps,
@@ -187,6 +199,14 @@ final class CameraModel {
         source.mediaQueue.async { [recorder] in
             let finished = recorder.current
             recorder.current = nil
+            let movie = recorder.movie
+            recorder.movie = nil
+            let handle: (Result<Clip, Error>) -> Void = { result in
+                Task { @MainActor in
+                    await self.handleFinished(result, location: location, background: background)
+                }
+            }
+            if let movie { return movie.finish(completion: handle) }
             guard let finished else {
                 Task { @MainActor in
                     self.isSaving = false
@@ -195,11 +215,7 @@ final class CameraModel {
                 }
                 return
             }
-            finished.finish { result in
-                Task { @MainActor in
-                    await self.handleFinished(result, location: location, background: background)
-                }
-            }
+            finished.finish(completion: handle)
         }
         source.setOrientationLocked(false)
         hud.setSize(previewHUDSize)
