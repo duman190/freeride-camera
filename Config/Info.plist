@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleDisplayName</key>
+	<string>FreerideCam</string>
+	<key>NSCameraUsageDescription</key>
+	<string>FreerideCam records video of your ride.</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>FreerideCam records sound with your video.</string>
+	<key>NSLocationWhenInUseUsageDescription</key>
+	<string>Your location gives the speed, altitude, ski resort, weather and map position drawn on your video.</string>
+	<key>NSPhotoLibraryAddUsageDescription</key>
+	<string>FreerideCam saves your videos to Photos.</string>
+	<key>UIFileSharingEnabled</key>
+	<true/>
+	<key>LSSupportsOpeningDocumentsInPlace</key>
+	<true/>
+	<key>UIRequiresFullScreen</key>
+	<true/>
+	<key>UIStatusBarHidden</key>
+	<true/>
+	<key>UIViewControllerBasedStatusBarAppearance</key>
+	<false/>
+	<key>UILaunchScreen</key>
+	<dict/>
+	<key>UISupportedInterfaceOrientations</key>
+	<array>
+		<string>UIInterfaceOrientationPortrait</string>
+	</array>
+	<key>ITSAppUsesNonExemptEncryption</key>
+	<false/>
+</dict>
+</plist>
