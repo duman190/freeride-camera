@@ -99,6 +99,50 @@ final class DepthTests: XCTestCase {
         }
     }
 
+    /// The exporter prepares frames while earlier ones are still being drawn. Each has to keep its own depth.
+    func testFramesUnderWayKeepTheirOwnDepth() async throws {
+        let url = try await video(CGSize(width: 1280, height: 720), count: 1), asset = AVURLAsset(url: url)
+        let file = url.appendingPathExtension("depth")
+        defer { for file in [url, file] { try? FileManager.default.removeItem(at: file) } }
+        try DepthFile.write(to: file, width: 504, height: 280, count: 8) { self.picture(504, 280, $0 * 12) }
+        let tracks = try await asset.loadTracks(withMediaType: .video), track = try XCTUnwrap(tracks.first)
+        let (instruction, size) = try await Depth3DView.instruction(for: track, depth: DepthFile(file))
+        let reader = try AVAssetReader(asset: asset)
+        let output = AVAssetReaderTrackOutput(track: track, outputSettings: [
+            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+            kCVPixelBufferMetalCompatibilityKey as String: true,
+        ])
+        reader.add(output)
+        XCTAssertTrue(reader.startReading())
+        let source = try XCTUnwrap(output.copyNextSampleBuffer()?.imageBuffer)
+
+        func draw(atOnce: Int) throws -> [Data] {
+            let painter = try XCTUnwrap(Depth3DView.Painter())
+            var drawn: [Data] = []
+            for first in stride(from: 0, to: 8, by: atOnce) {
+                let frames = try (first..<min(8, first + atOnce)).map { index in
+                    var made: CVPixelBuffer?
+                    CVPixelBufferCreate(nil, Int(size.width), Int(size.height), kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+                                        [kCVPixelBufferMetalCompatibilityKey: true, kCVPixelBufferIOSurfacePropertiesKey: [:]] as CFDictionary, &made)
+                    let target = try XCTUnwrap(made)
+                    return (try painter.draw(source, into: target, at: (Double(index) + 0.5) / DepthFile.fps, instruction), target)
+                }
+                for (commands, _) in frames { commands.commit() }
+                for (commands, target) in frames {
+                    commands.waitUntilCompleted()
+                    CVPixelBufferLockBaseAddress(target, .readOnly)
+                    defer { CVPixelBufferUnlockBaseAddress(target, .readOnly) }
+                    let base = try XCTUnwrap(CVPixelBufferGetBaseAddressOfPlane(target, 0)), row = CVPixelBufferGetBytesPerRowOfPlane(target, 0)
+                    drawn.append((0..<Int(size.height)).reduce(into: Data()) { $0.append(Data(bytes: base + $1 * row, count: Int(size.width))) })
+                }
+            }
+            return drawn
+        }
+        let alone = try draw(atOnce: 1)
+        XCTAssertEqual(Set(alone).count, 8, "every depth picture looks different")
+        XCTAssertTrue(try draw(atOnce: 5) == alone)
+    }
+
     /// Before and after: an upright video side by side, a wide one over and under, with the untouched one first.
     func testExportsBesideTheOriginal() async throws {
         try? Clip.create(at: Date(timeIntervalSince1970: 6000)).delete()

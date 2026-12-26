@@ -1,6 +1,7 @@
 @preconcurrency import AVFoundation
 import Metal
 import MetalPerformanceShaders
+import os
 
 /// Draws a video deeper than it was filmed, from how near everything in it is.
 /// Used for playing and exporting alike.
@@ -188,8 +189,10 @@ enum Depth3DView {
             var pad: Int32 = 0
         }
 
-        /// Reusable ring slot of intermediate textures so 30 Hz depth frames perform zero `makeTexture` allocations.
-        private struct DepthTextures {
+        /// Textures for one depth picture. Used again once no frame is being drawn from them.
+        private final class DepthTextures: @unchecked Sendable {
+            /// How many frames under way still read these.
+            let users = OSAllocatedUnfairLock(initialState: 0)
             let depthWidth: Int, depthHeight: Int
             let small: MTLTexture
             let edgesTmp: MTLTexture
@@ -201,6 +204,14 @@ enum Depth3DView {
             let relief: MTLTexture
             let tiles: MTLTexture
             let highest: MTLTexture
+
+            init(depthWidth: Int, depthHeight: Int, small: MTLTexture, edgesTmp: MTLTexture, sharp: MTLTexture, grown: MTLTexture,
+                 quarter: MTLTexture, around: MTLTexture, here: MTLTexture, relief: MTLTexture, tiles: MTLTexture, highest: MTLTexture) {
+                (self.depthWidth, self.depthHeight) = (depthWidth, depthHeight)
+                (self.small, self.edgesTmp, self.sharp, self.grown) = (small, edgesTmp, sharp, grown)
+                (self.quarter, self.around, self.here) = (quarter, around, here)
+                (self.relief, self.tiles, self.highest) = (relief, tiles, highest)
+            }
         }
 
         private let metal: Metal
@@ -208,7 +219,6 @@ enum Depth3DView {
         private let blurTight: MPSImageGaussianBlur
         private var cache: CVMetalTextureCache
         private var depthSlots: [DepthTextures] = []
-        private var nextSlot = 0
         private var near: (index: Int, slot: DepthTextures)?
 
         init?() {
@@ -249,32 +259,28 @@ enum Depth3DView {
         private func acquireDepthSlot(width: Int, height: Int) throws -> DepthTextures {
             if depthSlots.first?.depthWidth != width || depthSlots.first?.depthHeight != height {
                 depthSlots.removeAll()
-                nextSlot = 0
                 near = nil
             }
-            if depthSlots.count < 3 {
-                let isUpright = height >= width
-                let sw = isUpright ? 540 : 960, sh = isUpright ? 960 : 540
-                let qw = sw / 4, qh = sh / 4
-                let tw = sw / 20, th = sh / 20
-                let slot = DepthTextures(
-                    depthWidth: width, depthHeight: height,
-                    small: try makeTex(.r8Unorm, width, height, shared: true),
-                    edgesTmp: try makeTex(.rg16Float, sw, sh),
-                    sharp: try makeTex(.r16Float, sw, sh),
-                    grown: try makeTex(.r16Float, sw, sh),
-                    quarter: try makeTex(.r16Float, qw, qh),
-                    around: try makeTex(.r16Float, qw, qh),
-                    here: try makeTex(.r16Float, qw, qh),
-                    relief: try makeTex(.rg16Float, qw, qh),
-                    tiles: try makeTex(.r16Float, tw, th),
-                    highest: try makeTex(.r16Float, tw, th)
-                )
-                depthSlots.append(slot)
-                return slot
-            }
-            let slot = depthSlots[nextSlot]
-            nextSlot = (nextSlot + 1) % depthSlots.count
+            // The CPU writes into these, so not while a frame that is still being drawn reads them.
+            if let free = depthSlots.first(where: { $0.users.withLock { $0 == 0 } }) { return free }
+            let isUpright = height >= width
+            let sw = isUpright ? 540 : 960, sh = isUpright ? 960 : 540
+            let qw = sw / 4, qh = sh / 4
+            let tw = sw / 20, th = sh / 20
+            let slot = DepthTextures(
+                depthWidth: width, depthHeight: height,
+                small: try makeTex(.r8Unorm, width, height, shared: true),
+                edgesTmp: try makeTex(.rg16Float, sw, sh),
+                sharp: try makeTex(.r16Float, sw, sh),
+                grown: try makeTex(.r16Float, sw, sh),
+                quarter: try makeTex(.r16Float, qw, qh),
+                around: try makeTex(.r16Float, qw, qh),
+                here: try makeTex(.r16Float, qw, qh),
+                relief: try makeTex(.rg16Float, qw, qh),
+                tiles: try makeTex(.r16Float, tw, th),
+                highest: try makeTex(.r16Float, tw, th)
+            )
+            depthSlots.append(slot)
             return slot
         }
 
@@ -390,7 +396,12 @@ enum Depth3DView {
             } else {
                 run(metal.plainNV12, [srcY.0, srcUV.0, dstY.0, dstUV.0], width: Int(chromaW), height: Int(chromaH), commands, uniforms)
             }
-            commands.addCompletedHandler { [used] _ in _ = used.count }  // alive until drawn
+            let depthInUse = instruction.depth == nil ? nil : near?.slot
+            depthInUse?.users.withLock { $0 += 1 }
+            commands.addCompletedHandler { [used] _ in  // alive until drawn
+                _ = used.count
+                depthInUse?.users.withLock { $0 -= 1 }
+            }
             CVMetalTextureCacheFlush(cache, 0)
         }
 
