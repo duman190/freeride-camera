@@ -9,7 +9,7 @@ struct CameraScreen: View {
             let previewHeight = min(screen.size.height, screen.size.width * 16 / 9)
             ZStack(alignment: .top) {
                 Color.black
-                PreviewView(model: model, rotation: model.camera.screenRotation)
+                PreviewView(model: model, rotation: model.camera.screenRotation, isDual: model.isDual, isFront: model.camera.isFront)
                     .frame(width: screen.size.width, height: previewHeight)
                     .overlay(alignment: .bottom) { StatusOverlays(model: model).padding(.bottom, 14) }
                     .overlay { ProblemOverlay(model: model) }
@@ -128,20 +128,32 @@ private struct ShutterRow: View {
                             .accessibilityValue(on ? "On" : "Off")
                     }
                 }
-                Button(action: model.flip) {
-                    Image(systemName: "arrow.triangle.2.circlepath")
-                        .font(.system(size: 21, weight: .medium))
-                        .rotationEffect(turn)
-                        .frame(width: 52, height: 52)
-                        .background(.white.opacity(0.12), in: .circle)
+                VStack(spacing: 8) {
+                    cameraButton("arrow.triangle.2.circlepath", "Switch camera", turn: turn, model.flip)
+                    if CameraModel.canFilmWithBoth {
+                        cameraButton("pip.fill", "Both cameras", turn: turn, isOn: model.isDual, model.toggleDual)
+                            .disabled(model.isSaving || model.camera.problem == .cameraDenied)
+                            .accessibilityValue(model.isDual ? "On" : "Off")
+                    }
                 }
-                .accessibilityLabel("Switch camera")
             }
             .frame(width: 104, alignment: .trailing)
             .opacity(model.isRecording ? 0.25 : 1)
             .disabled(model.isRecording)
         }
         .foregroundStyle(.white)
+    }
+
+    private func cameraButton(_ symbol: String, _ name: String, turn: Angle, isOn: Bool = false, _ action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: symbol)
+                .font(.system(size: 19, weight: .medium))
+                .foregroundStyle(isOn ? .yellow : .white)
+                .rotationEffect(turn)
+                .frame(width: 48, height: 48)
+                .background(.white.opacity(isOn ? 0.22 : 0.12), in: .circle)
+        }
+        .accessibilityLabel(name)
     }
 
     private func qualityButton(_ value: String, _ name: String, turn: Angle, _ action: @escaping () -> Void) -> some View {

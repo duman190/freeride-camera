@@ -12,7 +12,7 @@ final class HUDEngine: Sendable {
         var isScheduled = false
         var frame: HUDFrame?
         var onFrame: (@Sendable (HUDFrame) -> Void)?
-        var onData: (@Sendable (HUDData) -> Void)?
+        var onData: [ObjectIdentifier: @Sendable (HUDData) -> Void] = [:]
     }
 
     private let queue = DispatchQueue(label: "hud.render", qos: .userInitiated)
@@ -26,8 +26,9 @@ final class HUDEngine: Sendable {
     }
 
     /// Event-driven data listener used by `MovieRide` so 4K logging avoids a 30 Hz polling timer.
-    func setDataListener(_ listener: (@Sendable (HUDData) -> Void)?) {
-        state.withLockUnchecked { $0.onData = listener }
+    /// Two cameras make two rides, so there can be one per `owner`.
+    func setDataListener(for owner: AnyObject, _ listener: (@Sendable (HUDData) -> Void)?) {
+        state.withLockUnchecked { $0.onData[ObjectIdentifier(owner)] = listener }
     }
 
     /// The newest HUD for frames of `size` pixels, or nil while the first one of that size is being drawn.
@@ -49,13 +50,13 @@ final class HUDEngine: Sendable {
     }
 
     func update(_ data: HUDData) {
-        let (changed, listener) = state.withLockUnchecked { state -> (Bool, (@Sendable (HUDData) -> Void)?) in
-            if state.data == data && state.frame != nil { return (false, nil) }
+        let (changed, listeners) = state.withLockUnchecked { state -> (Bool, [@Sendable (HUDData) -> Void]) in
+            if state.data == data && state.frame != nil { return (false, []) }
             state.data = data
-            return (true, state.onData)
+            return (true, Array(state.onData.values))
         }
         if changed {
-            listener?(data)
+            for listener in listeners { listener(data) }
             schedule()
         }
     }

@@ -690,20 +690,22 @@ final class ExportTests: XCTestCase {
 final class MovieRideTests: XCTestCase {
     /// Stands in for the system's movie recorder.
     private final class Recorder: CameraSource, @unchecked Sendable {
-        let previewLayer = CALayer(), mediaQueue = DispatchQueue(label: "test")
+        let mediaQueue = DispatchQueue(label: "test")
         var onVideo: ((CVPixelBuffer, CMTime) -> Void)?, onAudio: ((CMSampleBuffer) -> Void)?, onState: ((CameraState) -> Void)?
         var onZoom: ((CGFloat) -> Void)?, onInterruption: (() -> Void)?
-        let recordingSettings = RecordingSettings(video: nil, audio: nil), hasMovieRecorder = true
+        let recordingSettings = RecordingSettings(video: nil, audio: nil)
         private var end: ((Error?) -> Void)?
 
-        func startMovie(to url: URL, metadata: [AVMetadataItem],
+        func previewLayer(front: Bool) -> CALayer { CALayer() }
+        func usesMovieRecorder(for quality: VideoQuality) -> Bool { true }
+        func startMovie(front: Bool, to url: URL, metadata: [AVMetadataItem],
                         onStart: @escaping @Sendable (CMTime) -> Void, onEnd: @escaping @Sendable (Error?) -> Void) {
             end = onEnd
             onStart(CMClockGetTime(CMClockGetHostTimeClock()))
         }
-        func stopMovie() { end?(nil) }
+        func stopMovie(front: Bool) { end?(nil) }
         func start() {}
-        func stop() {}
+        func stop(then done: (@Sendable () -> Void)?) { done?() }
         func flip() {}
         func setQuality(_ quality: VideoQuality) {}
         func setZoom(_ factor: CGFloat, animated: Bool) {}
@@ -718,7 +720,7 @@ final class MovieRideTests: XCTestCase {
             defer { try? clip.delete() }
             let hud = HUDEngine()
             hud.update(HUDData(speedMPH: 0))
-            let recording = MovieRide(clip: clip, source: Recorder(), location: nil, hud: hud) {}
+            let recording = MovieRide(clip: clip, source: Recorder(), front: false, location: nil, hud: hud) {}
             for speed in 1...40 { hud.update(HUDData(speedMPH: speed)) }
             _ = try await withCheckedThrowingContinuation { next in recording.finish { next.resume(with: $0) } }
             hud.update(HUDData(speedMPH: 99))

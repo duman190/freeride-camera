@@ -9,7 +9,8 @@ final class DeviceCamera: NSObject, CameraSource, @unchecked Sendable {
     var onState: ((CameraState) -> Void)?
     var onZoom: ((CGFloat) -> Void)?
     var onInterruption: (() -> Void)?
-    var previewLayer: CALayer { preview }
+    func previewLayer(front: Bool) -> CALayer { preview }
+    func usesMovieRecorder(for quality: VideoQuality) -> Bool { !quality.isHD }
 
     var recordingSettings: RecordingSettings {
         cachedRecordingSettings.withLock { $0 }
@@ -32,7 +33,6 @@ final class DeviceCamera: NSObject, CameraSource, @unchecked Sendable {
     /// Records 4K. The other two outputs serve HD, where the overlay is drawn while recording.
     private let movieOutput = AVCaptureMovieFileOutput()
     private var movieHandlers: (onStart: @Sendable (CMTime) -> Void, onEnd: @Sendable (Error?) -> Void)?
-    let hasMovieRecorder = true
     private var videoInput: AVCaptureDeviceInput?
     private var cachedInputs: [Bool: AVCaptureDeviceInput] = [:]
     private var cachedCapabilities: [String: DeviceCapabilities] = [:]
@@ -49,10 +49,11 @@ final class DeviceCamera: NSObject, CameraSource, @unchecked Sendable {
     private let publishedZoomLock = OSAllocatedUnfairLock(initialState: CGFloat(0))
     private let cachedRecordingSettings = OSAllocatedUnfairLock(initialState: RecordingSettings(video: nil, audio: nil))
 
-    init(quality: VideoQuality) {
+    /// Starts with the front camera if `front`.
+    init(quality: VideoQuality, front: Bool = false) {
         preview = AVCaptureVideoPreviewLayer(session: session)
         preview.videoGravity = .resizeAspectFill
-        state = CameraState(quality: quality)
+        state = CameraState(isFront: front, quality: quality)
         super.init()
         let center = NotificationCenter.default
         center.addObserver(self, selector: #selector(interrupted), name: AVCaptureSession.wasInterruptedNotification, object: session)
@@ -89,10 +90,11 @@ final class DeviceCamera: NSObject, CameraSource, @unchecked Sendable {
         }
     }
 
-    func stop() {
+    func stop(then done: (@Sendable () -> Void)?) {
         sessionQueue.async {
             self.wantsRunning = false
             if self.session.isRunning { self.session.stopRunning() }
+            done?()
         }
     }
 
@@ -110,20 +112,24 @@ final class DeviceCamera: NSObject, CameraSource, @unchecked Sendable {
         // Written in pieces, so a crash or dead battery loses seconds rather than the whole run.
         movieOutput.movieFragmentInterval = CMTime(seconds: 5, preferredTimescale: 600)
 
-        if withAudio, let microphone = AVCaptureDevice.default(for: .audio),
-           let input = try? AVCaptureDeviceInput(device: microphone), session.canAddInput(input) {
-            // Keep the rider's music playing while recording.
-            session.automaticallyConfiguresApplicationAudioSession = false
-            let audio = AVAudioSession.sharedInstance()
-            try? audio.setCategory(.playAndRecord, mode: .videoRecording,
-                                   options: [.mixWithOthers, .allowBluetoothA2DP, .defaultToSpeaker])
-            try? audio.setActive(true)
-            session.addInput(input)
-        }
-        configured = useCamera(front: false)
+        if withAudio, let microphone = Self.microphone(for: session) { session.addInput(microphone) }
+        configured = useCamera(front: state.isFront)
         session.commitConfiguration()
         // Query recommendedVideoSettings after commitConfiguration so the active format & connections are live.
         if configured { refreshRecordingSettings() }
+    }
+
+    /// Nil without access. Add it to the session.
+    static func microphone(for session: AVCaptureSession) -> AVCaptureDeviceInput? {
+        guard AVCaptureDevice.authorizationStatus(for: .audio) == .authorized, let microphone = AVCaptureDevice.default(for: .audio),
+              let input = try? AVCaptureDeviceInput(device: microphone), session.canAddInput(input) else { return nil }
+        // Keep the rider's music playing while recording.
+        session.automaticallyConfiguresApplicationAudioSession = false
+        let audio = AVAudioSession.sharedInstance()
+        try? audio.setCategory(.playAndRecord, mode: .videoRecording,
+                               options: [.mixWithOthers, .allowBluetoothA2DP, .defaultToSpeaker])
+        try? audio.setActive(true)
+        return input
     }
 
     // MARK: Camera selection
@@ -143,7 +149,7 @@ final class DeviceCamera: NSObject, CameraSource, @unchecked Sendable {
             let caps = self.capabilities(for: device)
             guard let targetFormat = caps.formats[quality] else { return }
             let connection = self.videoConnection
-            let desiredStab = self.preferredStabilization(format: targetFormat)
+            let desiredStab = Self.preferredStabilization(format: targetFormat)
             let currentStab = connection?.preferredVideoStabilizationMode
 
             // Fast path: changing 30 <-> 60 fps on the same activeFormat avoids a 600ms session reconfiguration.
@@ -205,16 +211,23 @@ final class DeviceCamera: NSObject, CameraSource, @unchecked Sendable {
                 if let f60 { formats[q60] = f60; supported.append(q60) }
             }
         }
-        let multiplier = device.displayVideoZoomFactorMultiplier
-        let zoomOptions = ZoomOption.options(
-            switchOvers: device.virtualDeviceSwitchOverVideoZoomFactors.map { CGFloat(truncating: $0) },
-            sensorCrops: Self.sensorCrops(of: device),
-            multiplier: multiplier, maxFactor: device.maxAvailableVideoZoomFactor)
-        let maxZoom = min(device.maxAvailableVideoZoomFactor, (zoomOptions.last?.factor ?? 1) * 3)
+        let zoomOptions = Self.zoomOptions(of: device)
         let caps = DeviceCapabilities(formats: formats, supportedQualities: supported,
-                                      displayMultiplier: multiplier, zoomOptions: zoomOptions, maxZoom: maxZoom)
+                                      displayMultiplier: device.displayVideoZoomFactorMultiplier, zoomOptions: zoomOptions,
+                                      maxZoom: Self.maxZoom(of: device, options: zoomOptions))
         cachedCapabilities[device.uniqueID] = caps
         return caps
+    }
+
+    static func zoomOptions(of device: AVCaptureDevice) -> [ZoomOption] {
+        ZoomOption.options(
+            switchOvers: device.virtualDeviceSwitchOverVideoZoomFactors.map { CGFloat(truncating: $0) },
+            sensorCrops: sensorCrops(of: device),
+            multiplier: device.displayVideoZoomFactorMultiplier, maxFactor: device.maxAvailableVideoZoomFactor)
+    }
+
+    static func maxZoom(of device: AVCaptureDevice, options: [ZoomOption]) -> CGFloat {
+        min(device.maxAvailableVideoZoomFactor, (options.last?.factor ?? 1) * 3)
     }
 
     private static func canShareFor30FPS(format60: AVCaptureDevice.Format, format30: AVCaptureDevice.Format) -> Bool {
@@ -286,10 +299,11 @@ final class DeviceCamera: NSObject, CameraSource, @unchecked Sendable {
             && format.supportedColorSpaces.contains(.HLG_BT2020)
     }
 
-    private static func bestFormat(for quality: VideoQuality, on device: AVCaptureDevice) -> AVCaptureDevice.Format? {
+    /// Not every format can be used while another camera films as well.
+    static func bestFormat(for quality: VideoQuality, on device: AVCaptureDevice, withAnotherCamera: Bool = false) -> AVCaptureDevice.Format? {
         var best: AVCaptureDevice.Format?
         var bestRank: (Double, Int) = (.infinity, Int.max)
-        for format in device.formats {
+        for format in device.formats where !withAnotherCamera || format.isMultiCamSupported {
             let description = format.formatDescription
             let size = CMVideoFormatDescriptionGetDimensions(description)
             guard size.width == quality.longSide, size.height == quality.shortSide else { continue }
@@ -311,7 +325,7 @@ final class DeviceCamera: NSObject, CameraSource, @unchecked Sendable {
         return best
     }
 
-    private func preferredStabilization(format: AVCaptureDevice.Format) -> AVCaptureVideoStabilizationMode {
+    private static func preferredStabilization(format: AVCaptureDevice.Format) -> AVCaptureVideoStabilizationMode {
         format.isVideoStabilizationModeSupported(.cinematic) ? .cinematic : .auto
     }
 
@@ -332,32 +346,41 @@ final class DeviceCamera: NSObject, CameraSource, @unchecked Sendable {
     private func apply(_ quality: VideoQuality, format: AVCaptureDevice.Format, to device: AVCaptureDevice) {
         guard (try? device.lockForConfiguration()) != nil else { return }
         defer { device.unlockForConfiguration() }
+        Self.set(format, fps: quality.fps, on: device)
+        state.quality = quality
+        attachOutputs(for: quality)
+        if let connection = videoConnection {
+            Self.prepare(connection, of: quality.isHD ? nil : movieOutput, format: format, front: state.isFront)
+        }
+    }
+
+    /// `device` has to be locked.
+    static func set(_ format: AVCaptureDevice.Format, fps: Int, on device: AVCaptureDevice) {
         if device.activeFormat != format { device.activeFormat = format }
-        if Self.isHDR(format) {
+        if isHDR(format) {
             device.activeColorSpace = .HLG_BT2020
         } else if format.supportedColorSpaces.contains(.sRGB) {
             device.activeColorSpace = .sRGB
         }
-        let duration = CMTime(value: 1, timescale: CMTimeScale(quality.fps))
+        let duration = CMTime(value: 1, timescale: CMTimeScale(fps))
         device.activeVideoMinFrameDuration = duration
         device.activeVideoMaxFrameDuration = duration
         device.isSubjectAreaChangeMonitoringEnabled = true
-        state.quality = quality
-        attachOutputs(for: quality)
+    }
 
-        if let connection = videoConnection {
-            if !quality.isHD, movieOutput.availableVideoCodecTypes.contains(.hevc) {
-                // Everything else is left to the system, as in the Camera app.
-                movieOutput.setOutputSettings([AVVideoCodecKey: AVVideoCodecType.hevc], for: connection)
-            }
-            if connection.isVideoStabilizationSupported {
-                connection.preferredVideoStabilizationMode = preferredStabilization(format: format)
-            }
-            if connection.isVideoMirroringSupported {
-                connection.automaticallyAdjustsVideoMirroring = false
-                // Selfie videos are saved the way the preview shows them.
-                connection.isVideoMirrored = state.isFront
-            }
+    /// `recorder` is the movie output that `connection` feeds, if it does.
+    static func prepare(_ connection: AVCaptureConnection, of recorder: AVCaptureMovieFileOutput?, format: AVCaptureDevice.Format, front: Bool) {
+        if let recorder, recorder.availableVideoCodecTypes.contains(.hevc) {
+            // Everything else is left to the system, as in the Camera app.
+            recorder.setOutputSettings([AVVideoCodecKey: AVVideoCodecType.hevc], for: connection)
+        }
+        if connection.isVideoStabilizationSupported {
+            connection.preferredVideoStabilizationMode = preferredStabilization(format: format)
+        }
+        if connection.isVideoMirroringSupported {
+            connection.automaticallyAdjustsVideoMirroring = false
+            // Selfie videos are saved the way the preview shows them.
+            connection.isVideoMirrored = front
         }
     }
 
@@ -448,7 +471,7 @@ final class DeviceCamera: NSObject, CameraSource, @unchecked Sendable {
 
     // MARK: 4K recording
 
-    func startMovie(to url: URL, metadata: [AVMetadataItem],
+    func startMovie(front: Bool, to url: URL, metadata: [AVMetadataItem],
                     onStart: @escaping @Sendable (CMTime) -> Void, onEnd: @escaping @Sendable (Error?) -> Void) {
         sessionQueue.async {
             // Starting without a live connection raises an exception.
@@ -462,7 +485,7 @@ final class DeviceCamera: NSObject, CameraSource, @unchecked Sendable {
         }
     }
 
-    func stopMovie() {
+    func stopMovie(front: Bool) {
         sessionQueue.async { self.movieOutput.stopRecording() }
     }
 
@@ -497,17 +520,21 @@ final class DeviceCamera: NSObject, CameraSource, @unchecked Sendable {
     }
 
     private func zoom(_ device: AVCaptureDevice, to factor: CGFloat, animated: Bool) {
+        Self.zoom(device, to: factor, limit: state.maxZoom, animated: animated)
+        state.zoom = device.videoZoomFactor
+        publishedZoomLock.withLock { $0 = state.zoom }
+    }
+
+    static func zoom(_ device: AVCaptureDevice, to factor: CGFloat, limit: CGFloat, animated: Bool) {
         guard (try? device.lockForConfiguration()) != nil else { return }
         defer { device.unlockForConfiguration() }
-        let target = max(device.minAvailableVideoZoomFactor, min(factor, max(state.maxZoom, 1)))
+        let target = max(device.minAvailableVideoZoomFactor, min(factor, max(limit, 1)))
         if animated {
             device.ramp(toVideoZoomFactor: target, withRate: 24)
         } else {
             if device.isRampingVideoZoom { device.cancelVideoZoomRamp() }
             device.videoZoomFactor = target
         }
-        state.zoom = device.videoZoomFactor
-        publishedZoomLock.withLock { $0 = state.zoom }
     }
 
     func focus(at point: CGPoint) {
@@ -516,7 +543,11 @@ final class DeviceCamera: NSObject, CameraSource, @unchecked Sendable {
     }
 
     private func focus(devicePoint: CGPoint, once: Bool) {
-        guard let device = videoInput?.device, (try? device.lockForConfiguration()) != nil else { return }
+        if let device = videoInput?.device { Self.focus(device, at: devicePoint, once: once) }
+    }
+
+    static func focus(_ device: AVCaptureDevice, at devicePoint: CGPoint, once: Bool) {
+        guard (try? device.lockForConfiguration()) != nil else { return }
         defer { device.unlockForConfiguration() }
         let focus: AVCaptureDevice.FocusMode = once ? .autoFocus : .continuousAutoFocus
         if device.isFocusPointOfInterestSupported, device.isFocusModeSupported(focus) {
@@ -594,13 +625,18 @@ extension DeviceCamera: AVCaptureFileOutputRecordingDelegate {
 
     func fileOutput(_ output: AVCaptureFileOutput, didFinishRecordingTo outputFileURL: URL,
                     from connections: [AVCaptureConnection], error: Error?) {
-        // A full disk or an interruption also ends a recording with an error, but leaves a good file.
-        let usable = (error as NSError?)?.userInfo[AVErrorRecordingSuccessfullyFinishedKey] as? Bool ?? (error == nil)
+        let problem = Self.problem(afterRecording: error)
         if let error { log.error("Recording ended: \(error)") }
         sessionQueue.async {
             let handlers = self.movieHandlers
             self.movieHandlers = nil
-            handlers?.onEnd(usable ? nil : error)
+            handlers?.onEnd(problem)
         }
+    }
+
+    /// A full disk or an interruption also ends a recording with an error, but leaves a good file.
+    static func problem(afterRecording error: Error?) -> Error? {
+        let usable = (error as NSError?)?.userInfo[AVErrorRecordingSuccessfullyFinishedKey] as? Bool ?? (error == nil)
+        return usable ? nil : error
     }
 }

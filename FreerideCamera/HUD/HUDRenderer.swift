@@ -147,12 +147,24 @@ final class HUDRenderer {
 
     init(size: CGSize) {
         self.size = size
-        scale = min(size.width, size.height) / 402
+        scale = min(size.width, size.height) / Self.canvasWidth
         canvas = CGSize(width: size.width / scale, height: size.height / scale)
         // Portrait video fills the top of the screen, so its HUD starts below the Dynamic Island.
-        insets = size.height > size.width
-            ? UIEdgeInsets(top: 58, left: 20, bottom: 18, right: 20)
+        insets = Self.insets(portrait: size.height > size.width)
+    }
+
+    static let canvasWidth: CGFloat = 402
+    private static let weatherBox = CGSize(width: 200, height: 92)
+
+    private static func insets(portrait: Bool) -> UIEdgeInsets {
+        portrait ? UIEdgeInsets(top: 58, left: 20, bottom: 18, right: 20)
             : UIEdgeInsets(top: 22, left: 34, bottom: 20, right: 34)
+    }
+
+    /// Where the resort and weather end: from the right edge and from the top, in points of the canvas.
+    static func weatherCorner(portrait: Bool) -> CGPoint {
+        let insets = insets(portrait: portrait)
+        return CGPoint(x: insets.right, y: insets.top + weatherBox.height)
     }
 
     func render(_ data: HUDData) -> HUDFrame {
@@ -161,7 +173,7 @@ final class HUDRenderer {
             renderMapTile(map, heading: data.heading)
         }
         let resort = data.resortName == nil && data.weather == nil ? nil
-            : tile(.resort, .resort(data.resortName, data.weather), CGSize(width: 200, height: 92), .topRight) { ctx, box in
+            : tile(.resort, .resort(data.resortName, data.weather), Self.weatherBox, .topRight) { ctx, box in
                 self.drawResort(data.resortName, data.weather, in: box, context: ctx)
             }
         let speed = tile(.speed, .speed(data.speedMPH, data.altitudeFeet), CGSize(width: 180, height: 104), .topLeft) { ctx, box in

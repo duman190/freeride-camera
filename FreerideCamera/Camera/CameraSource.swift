@@ -17,6 +17,14 @@ struct VideoQuality: Hashable, Codable {
 }
 
 extension VideoQuality {
+    /// Itself if supported. Otherwise it gives up HDR first, then the frame rate, then the resolution.
+    func closest(in supported: [VideoQuality]) -> VideoQuality? {
+        func distance(_ other: VideoQuality) -> Int {
+            (other.resolution == resolution ? 0 : 4) + (other.fps == fps ? 0 : 2) + (other.hdr == hdr ? 0 : 1)
+        }
+        return supported.min { distance($0) < distance($1) }
+    }
+
     /// Settings saved before HDR existed lack it.
     init(from decoder: Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
@@ -46,9 +54,12 @@ struct RecordingSettings: @unchecked Sendable {
     let audio: [String: Any]?
 }
 
-/// A camera that delivers upright frames. The device camera and its simulator stand-in both conform.
+/// A camera that delivers upright frames, or a pair of cameras of which one is the main one. The device cameras and their simulator stand-in conform.
 protocol CameraSource: AnyObject, Sendable {
-    var previewLayer: CALayer { get }
+    /// Films with the back and the front camera at once. `flip` then makes the other one the main one.
+    var isDual: Bool { get }
+    /// The live picture. A single camera has one for both sides.
+    func previewLayer(front: Bool) -> CALayer
     /// Audio and video arrive here, in order.
     var mediaQueue: DispatchQueue { get }
     /// Called on `mediaQueue`.
@@ -62,16 +73,18 @@ protocol CameraSource: AnyObject, Sendable {
     /// Safe to read from any queue (e.g. `mediaQueue` when preparing a recording).
     var recordingSettings: RecordingSettings { get }
 
-    /// Whether 4K goes through `startMovie` instead of `onVideo` and `onAudio`.
-    var hasMovieRecorder: Bool { get }
+    /// Whether videos go through `startMovie` instead of `onVideo` and `onAudio`.
+    func usesMovieRecorder(for quality: VideoQuality) -> Bool
+    /// `front` picks one of two cameras; a single one ignores it.
     /// `onStart` gets the host time of the first frame. `onEnd` is called exactly once, also when the recording
     /// ends by itself, with an error only if there is no usable file.
-    func startMovie(to url: URL, metadata: [AVMetadataItem],
+    func startMovie(front: Bool, to url: URL, metadata: [AVMetadataItem],
                     onStart: @escaping @Sendable (CMTime) -> Void, onEnd: @escaping @Sendable (Error?) -> Void)
-    func stopMovie()
+    func stopMovie(front: Bool)
 
     func start()
-    func stop()
+    /// `done` runs on any queue, once the camera is free for others.
+    func stop(then done: (@Sendable () -> Void)?)
     func flip()
     func setQuality(_ quality: VideoQuality)
     func setZoom(_ factor: CGFloat, animated: Bool)
@@ -79,4 +92,9 @@ protocol CameraSource: AnyObject, Sendable {
     func focus(at point: CGPoint)
     /// While locked, turning the phone no longer turns the video.
     func setOrientationLocked(_ locked: Bool)
+}
+
+extension CameraSource {
+    var isDual: Bool { false }
+    func stop() { stop(then: nil) }
 }

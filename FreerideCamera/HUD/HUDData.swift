@@ -20,9 +20,22 @@ struct HUDData: Codable, Equatable {
     var weather: WeatherReport?
     /// Whole degrees, 0..<360, true north when available.
     var heading: Int?
+    /// Which camera `heading` belongs to. Not saved: in a saved ride it is the one that filmed it.
+    var headingIsFront = false
     var map: Map?
     /// Degrees, straight down the fall line.
     var slope: Int?
+
+    private enum CodingKeys: String, CodingKey { case speedMPH, altitudeFeet, resortName, weather, heading, map, slope }
+
+    /// The two cameras look in opposite directions.
+    func seen(byFront front: Bool) -> HUDData {
+        guard front != headingIsFront else { return self }
+        var data = self
+        data.heading = heading.map { ($0 + 180) % 360 }
+        data.headingIsFront = front
+        return data
+    }
 }
 
 /// Saved rides name their resort; the map itself comes from the app.

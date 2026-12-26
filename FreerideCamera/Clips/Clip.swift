@@ -122,8 +122,9 @@ struct Clip: Identifiable, Hashable, Sendable {
 
     private static func folderName(_ date: Date) -> String { "Ride " + dateFormatterLock.withLock { dateFormatter.string(from: date) } }
 
-    static func create(at date: Date = .now) throws -> Clip {
-        var folder = URL.documentsDirectory.appending(path: folderName(date))
+    /// `camera` tells apart two rides filmed at once.
+    static func create(at date: Date = .now, camera: String? = nil) throws -> Clip {
+        var folder = URL.documentsDirectory.appending(path: folderName(date) + (camera.map { " " + $0 } ?? ""))
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         // Videos are large, so keep them out of iCloud backups.
         var values = URLResourceValues()

@@ -21,7 +21,11 @@ final class CameraModel {
     var message: String?
 
     let tracker: RideTracker
-    @ObservationIgnored let source: CameraSource
+    /// Films with both cameras at once, each to its own video.
+    private(set) var isDual = false
+    @ObservationIgnored private(set) var source: CameraSource
+    /// The cameras are being handed from one source to the next.
+    @ObservationIgnored private var isChangingSource = false
     @ObservationIgnored let hud = HUDEngine()
     @ObservationIgnored private let recorder: RecorderBox
     @ObservationIgnored private var overlayTask: Task<Void, Never>?
@@ -35,23 +39,31 @@ final class CameraModel {
     /// Read and written on the media queue only.
     private final class RecorderBox: @unchecked Sendable {
         var current: RideRecorder?
-        var movie: MovieRide?
+        /// One for each camera that films.
+        var movies: [MovieRide] = []
     }
 
     private nonisolated static let qualityKey = "quality"
 
     init() {
+        source = Self.makeSource(dual: false, front: false)
+        tracker = RideTracker(hud: hud)
+        recorder = RecorderBox()
+        connectSource()
+    }
+
+    private static func makeSource(dual: Bool, front: Bool) -> CameraSource {
         let quality = UserDefaults.standard.data(forKey: Self.qualityKey)
             .flatMap { try? JSONDecoder().decode(VideoQuality.self, from: $0) } ?? VideoQuality()
         #if targetEnvironment(simulator)
-        source = SimulatedCamera(quality: quality)
+        return SimulatedCamera(quality: quality, front: front, dual: dual)
         #else
-        source = DeviceCamera(quality: quality)
+        return dual ? DualCamera(quality: quality) : DeviceCamera(quality: quality, front: front)
         #endif
-        tracker = RideTracker(hud: hud)
-        let box = RecorderBox()
-        recorder = box
+    }
 
+    private func connectSource() {
+        let box = recorder
         source.onVideo = { [hud, weak self] pixels, time in
             guard let recorder = box.current else { return }
             recorder.append(pixels, at: time, data: hud.currentData)
@@ -69,7 +81,7 @@ final class CameraModel {
         mediumImpact.prepare()
         lightImpact.prepare()
         isActive = true
-        if !isCameraCovered { source.start() }
+        startCamera()
         tracker.start()
         Task {
             await moveToPhotos(quietly: true)
@@ -84,8 +96,12 @@ final class CameraModel {
     var isCameraCovered = false {
         didSet {
             guard isActive, !isRecording, isCameraCovered != oldValue else { return }
-            if isCameraCovered { source.stop() } else { source.start() }
+            if isCameraCovered { source.stop() } else { startCamera() }
         }
+    }
+
+    private func startCamera() {
+        if isActive, !isCameraCovered, !isChangingSource { source.start() }
     }
 
     func disappear() {
@@ -129,10 +145,40 @@ final class CameraModel {
         source.setZoom(clamped, animated: false)
     }
 
+    /// With both cameras on, the other one becomes the main one, also while recording.
     func flip() {
-        guard !isRecording else { return }
+        guard !isRecording || isDual else { return }
         lightImpact.impactOccurred()
         source.flip()
+    }
+
+    #if targetEnvironment(simulator)
+    static let canFilmWithBoth = true
+    #else
+    static let canFilmWithBoth = DualCamera.isSupported
+    #endif
+
+    /// Both cameras start with the back one as the main one. A single camera goes on with the one that was.
+    func toggleDual() {
+        guard Self.canFilmWithBoth, !isRecording, !isSaving, !isChangingSource else { return }
+        lightImpact.impactOccurred()
+        let old = source
+        old.onState = nil
+        old.onZoom = nil
+        old.onInterruption = nil
+        let front = isDual && camera.isFront
+        source = Self.makeSource(dual: !isDual, front: front)
+        connectSource()
+        isDual.toggle()
+        camera.isFront = front
+        // Two sessions can't share a camera, so the next one waits for the last one.
+        isChangingSource = true
+        old.stop {
+            Task { @MainActor in
+                self.isChangingSource = false
+                self.startCamera()
+            }
+        }
     }
 
     func toggleResolution() { change { $0.resolution = $0.resolution == .hd ? .uhd : .hd } }
@@ -145,7 +191,15 @@ final class CameraModel {
         edit(&quality)
         // A camera without HDR still films in 4K.
         if !camera.supportedQualities.contains(quality), quality.recordsHDR { quality.hdr = false }
-        guard camera.supportedQualities.contains(quality) else { return }
+        if !camera.supportedQualities.contains(quality) {
+            // 4K with both cameras is slower than HD.
+            if quality.resolution != camera.quality.resolution, let closest = quality.closest(in: camera.supportedQualities) {
+                quality = closest
+            } else if isDual {
+                message = "With both cameras, this iPhone films \(quality.resolution.rawValue) at \(camera.quality.fps) frames per second only."
+            }
+        }
+        guard camera.supportedQualities.contains(quality), quality != camera.quality else { return }
         lightImpact.impactOccurred()
         // Optimistic UI update so the resolution/fps label reacts on the very next frame.
         camera.quality = quality
@@ -161,7 +215,7 @@ final class CameraModel {
     func toggleRecording() { isRecording ? stopRecording() : startRecording() }
 
     private func startRecording() {
-        guard !isRecording, !isSaving, camera.problem == nil else { return }
+        guard !isRecording, !isSaving, !isChangingSource, camera.problem == nil else { return }
         overlayTask?.cancel()  // recording needs the whole encoder
         // Flip UI state & haptic immediately (< 1 ms) and construct AVAssetWriters off the main thread.
         isRecording = true
@@ -176,14 +230,20 @@ final class CameraModel {
         let source = source
         let recorderBox = recorder
         let hud = hud
-        let usesMovieRecorder = source.hasMovieRecorder && !quality.isHD
+        let usesMovieRecorder = source.usesMovieRecorder(for: quality)
+        let cameras = isDual ? [false, true] : [camera.isFront]
 
         source.mediaQueue.async {
             do {
                 if usesMovieRecorder {
-                    recorderBox.movie = MovieRide(
-                        clip: try Clip.create(), source: source, location: location, hud: hud,
-                        endedEarly: { Task { @MainActor [weak self] in self?.stopRecording() } })
+                    let now = Date.now
+                    let clips = try cameras.map { front in
+                        (front, try Clip.create(at: now, camera: cameras.count == 1 ? nil : front ? "front" : "back"))
+                    }
+                    recorderBox.movies = clips.map { front, clip in
+                        MovieRide(clip: clip, source: source, front: front, location: location, hud: hud,
+                                  endedEarly: { Task { @MainActor [weak self] in self?.stopRecording() } })
+                    }
                     return
                 }
                 let settings = source.recordingSettings
@@ -216,15 +276,15 @@ final class CameraModel {
         source.mediaQueue.async { [recorder] in
             let finished = recorder.current
             recorder.current = nil
-            let movie = recorder.movie
-            recorder.movie = nil
-            let handle: (Result<Clip, Error>) -> Void = { result in
+            let movies = recorder.movies
+            recorder.movies = []
+            let handle: ([Result<Clip, Error>]) -> Void = { results in
                 Task { @MainActor in
-                    await self.handleFinished(result)
+                    await self.handleFinished(results)
                     background.end()
                 }
             }
-            if let movie { return movie.finish(completion: handle) }
+            if !movies.isEmpty { return MovieRide.finish(movies, completion: handle) }
             guard let finished else {
                 Task { @MainActor in
                     self.isSaving = false
@@ -233,32 +293,26 @@ final class CameraModel {
                 }
                 return
             }
-            finished.finish(completion: handle)
+            finished.finish { handle([$0]) }
         }
         source.setOrientationLocked(false)
         hud.setSize(previewHUDSize)
     }
 
     /// Re-enables recording as soon as the file is closed; thumbnail generation and Photos transfer continue in the background.
-    private func handleFinished(_ result: Result<Clip, Error>) async {
-        switch result {
-        case .failure(let error):
-            isSaving = false
-            message = "Recording failed: \(error.localizedDescription)"
-            makeOverlays()
-        case .success(let clip):
-            clip.isPending = true
-            if let cached = clip.cachedThumbnail() {
-                thumbnail = cached
-            }
-            // Unlock the shutter button immediately instead of blocking on 4K HEVC thumbnail decoding.
-            isSaving = false
-            makeOverlays()
-            if clip.cachedThumbnail() == nil {
-                thumbnail = await clip.thumbnail()
-            }
-            await moveToPhotos()
+    private func handleFinished(_ results: [Result<Clip, Error>]) async {
+        let clips = results.compactMap { try? $0.get() }
+        for clip in clips { clip.isPending = true }
+        for case .failure(let error) in results {
+            message = (clips.isEmpty ? "Recording failed: " : "One of the two videos failed: ") + error.localizedDescription
         }
+        if let cached = clips.first?.cachedThumbnail() { thumbnail = cached }
+        // Unlock the shutter button immediately instead of blocking on 4K HEVC thumbnail decoding.
+        isSaving = false
+        makeOverlays()
+        guard let clip = clips.first else { return }
+        if clip.cachedThumbnail() == nil { thumbnail = await clip.thumbnail() }
+        await moveToPhotos()
     }
 
     // MARK: Photos

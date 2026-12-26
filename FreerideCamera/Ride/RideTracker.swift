@@ -10,7 +10,19 @@ final class RideTracker: NSObject {
     @ObservationIgnored private(set) var lastLocation: CLLocation?
     @ObservationIgnored var facingFront: Bool {
         get { motionState.withLock { $0.facingFront } }
-        set { motionState.withLock { $0.facingFront = newValue } }
+        set {
+            let turned = motionState.withLock { state in
+                guard state.facingFront != newValue else { return false }
+                state.facingFront = newValue
+                // Turn at once rather than sweeping round through the smoothing.
+                state.smoothedHeading = state.smoothedHeading.map { Heading.normalized($0 + 180) }
+                state.lastDegrees = nil
+                return true
+            }
+            guard turned else { return }
+            data = data.seen(byFront: newValue)
+            publish()
+        }
     }
 
     private struct MotionState {
@@ -184,19 +196,20 @@ final class RideTracker: NSObject {
         // Deliver motion on a background queue; only wake the main thread when heading actually changes.
         motion.startDeviceMotionUpdates(using: frame, to: motionQueue) { [weak self] sample, _ in
             guard let self, let rotation = sample?.attitude.rotationMatrix else { return }
-            let changedDegrees: Int? = self.motionState.withLock { state in
+            let changed: (degrees: Int, front: Bool)? = self.motionState.withLock { state in
                 guard let target = Heading.camera(m31: rotation.m31, m32: rotation.m32, facingFront: state.facingFront) else { return nil }
                 let heading = Heading.smooth(state.smoothedHeading, toward: target)
                 state.smoothedHeading = heading
                 let degrees = Int(heading.rounded()) % 360
                 guard degrees != state.lastDegrees else { return nil }
                 state.lastDegrees = degrees
-                return degrees
+                return (degrees, state.facingFront)
             }
-            if let degrees = changedDegrees {
+            if let changed {
                 DispatchQueue.main.async { [weak self] in
-                    guard let self, self.data.heading != degrees else { return }
-                    self.data.heading = degrees
+                    guard let self, self.data.heading != changed.degrees || self.data.headingIsFront != changed.front else { return }
+                    self.data.heading = changed.degrees
+                    self.data.headingIsFront = changed.front
                     self.publish()
                 }
             }
