@@ -1,11 +1,11 @@
 import SwiftUI
 
 /// Packed snow with a fresh layer on top, while more snow falls behind it. One value per day makes bars with a snow
-/// hat, two make a ridge with a line through it. The top of the snow marks the value.
+/// hat, two make a white ridge with a baby blue one in front. The top of the snow marks the value.
 struct SnowChart: View {
     let points: [ChartPoint]
     let value: (ChartPoint) -> Double
-    /// Drawn as a line inside the snow; without it the chart has bars.
+    /// The ridge in front, always the lower one; without it the chart has bars.
     var second: ((ChartPoint) -> Double)?
     /// How many bars have risen from the ground so far.
     let revealed: Int
@@ -47,7 +47,7 @@ struct SnowChart: View {
                 if let second {
                     SnowRidge(index: point.id, first: max(0, points.count - Self.visible), slot: slot,
                               tops: points.map { plot.height * value($0) / scale.end },
-                              lines: points.map { plot.height * second($0) / scale.end }, progress: progress)
+                              averages: points.map { plot.height * second($0) / scale.end }, progress: progress)
                         .frame(width: slot, height: plot.height + Self.headroom)
                 } else {
                     SnowBar(seed: UInt64(point.id + 3))
@@ -111,8 +111,6 @@ private struct SeededRandom {
 
 extension Color {
     static let snow = rgb(214, 230, 247)
-    /// Stands out on snow and on the dark list.
-    static let ice = rgb(36, 110, 225)
     static let babyBlue = rgb(142, 192, 246)
 }
 
@@ -203,7 +201,7 @@ private struct SnowRidge: View, Animatable {
     let first: Int
     let slot: CGFloat
     /// Heights in points, one per day.
-    let tops: [Double], lines: [Double]
+    let tops: [Double], averages: [Double]
     var progress: Double
 
     var animatableData: Double {
@@ -241,24 +239,28 @@ private struct SnowRidge: View, Animatable {
     }
 
     private func draw(_ context: GraphicsContext, ground: Double) {
+        drawRidge(context, tops, ground, [rgb(246, 249, 254), rgb(205, 221, 242)], seed: index + 3)
+        drawRidge(context, averages, ground, [rgb(168, 208, 250), rgb(116, 173, 238)], seed: index + 503)
+    }
+
+    private func drawRidge(_ context: GraphicsContext, _ heights: [Double], _ ground: Double, _ colors: [Color], seed: Int) {
         // From the first day to the last, not beyond.
         let left = index == 0 ? slot / 2 : -Self.margin
-        let right = index == tops.count - 1 ? slot / 2 : slot + Self.margin
+        let right = index == heights.count - 1 ? slot / 2 : slot + Self.margin
         let xs = Array(stride(from: left, to: right, by: 1.5)) + [right]
-        func curve(_ heights: [Double]) -> [CGPoint] { xs.map { CGPoint(x: $0, y: ground - height(heights, at: $0)) } }
-        let top = curve(tops)
+        let top = xs.map { CGPoint(x: $0, y: ground - height(heights, at: $0)) }
 
-        if tops.count > 1 {
+        if heights.count > 1 {
             var hill = Path()
             hill.addLines([CGPoint(x: left, y: ground)] + top + [CGPoint(x: right, y: ground)])
             hill.closeSubpath()
-            context.fill(hill, with: .linearGradient(Gradient(colors: [rgb(200, 221, 245), rgb(160, 195, 236), rgb(118, 163, 220)]),
-                                                     startPoint: CGPoint(x: 0, y: ground - (tops.max() ?? 0)), endPoint: CGPoint(x: 0, y: ground)))
+            context.fill(hill, with: .linearGradient(Gradient(colors: colors), startPoint: CGPoint(x: 0, y: ground - (heights.max() ?? 0)),
+                                                     endPoint: CGPoint(x: 0, y: ground)))
 
             // Fresh snow along the surface, hanging down in lobes and thinning out at both ends.
             let under = xs.enumerated().map { step, x in
                 let along = x + Double(index) * slot
-                let ends = min(1, (along - slot / 2) / 8, (Double(tops.count) * slot - slot / 2 - along) / 8)
+                let ends = min(1, (along - slot / 2) / 8, (Double(heights.count) * slot - slot / 2 - along) / 8)
                 let depth = 8 + 2.6 * sin(along * 0.33) + 1.6 * sin(along * 0.19 + 2)
                 return CGPoint(x: x, y: min(ground, top[step].y + depth * max(0, ends).squareRoot()))
             }
@@ -267,7 +269,7 @@ private struct SnowRidge: View, Animatable {
             fresh.closeSubpath()
             context.drawLayer { layer in
                 layer.clip(to: hill)
-                var random = SeededRandom(UInt64(index + 3))
+                var random = SeededRandom(UInt64(seed))
                 for _ in 0..<50 {
                     let side = random.next(0.6, 1.5), x = random.next(0, slot), y = ground - random.next(0, 200)
                     layer.fill(Path(ellipseIn: CGRect(x: x, y: y, width: side, height: side)), with: .color(.white.opacity(random.next(0.5, 1))))
@@ -283,23 +285,16 @@ private struct SnowRidge: View, Animatable {
                 edge.addLines(under)
                 layer.stroke(edge, with: .color(rgb(120, 160, 215).opacity(0.7)), lineWidth: 3)
             }
-
-            var line = Path()
-            line.addLines(curve(lines))
-            context.stroke(line, with: .color(.ice), style: StrokeStyle(lineWidth: 3, lineCap: .round, lineJoin: .round))
         }
 
-        let average = CGPoint(x: slot / 2, y: ground - grown(lines, index))
-        context.fill(Self.ball(average, 5.5), with: .color(.white))
-        context.fill(Self.ball(average, 4), with: .color(.ice))
-
-        let ball = Self.ball(CGPoint(x: slot / 2, y: ground - grown(tops, index)), 6.5)
+        // A snowball on the day itself.
+        let center = CGPoint(x: slot / 2, y: ground - grown(heights, index)), ball = Self.ball(center, 6)
         context.drawLayer { layer in
             layer.addFilter(.shadow(color: rgb(45, 85, 150).opacity(0.7), radius: 2, y: 1))
             layer.fill(ball, with: .color(.white))
         }
-        context.fill(ball, with: .radialGradient(Gradient(colors: [.white, rgb(240, 246, 254), rgb(175, 202, 236)]),
-                                                 center: CGPoint(x: slot / 2 - 2, y: ground - grown(tops, index) - 2.5), startRadius: 0, endRadius: 10))
+        context.fill(ball, with: .radialGradient(Gradient(colors: [.white, rgb(240, 246, 254), colors[1]]),
+                                                 center: CGPoint(x: center.x - 2, y: center.y - 2.5), startRadius: 0, endRadius: 9.5))
     }
 
     private static func ball(_ center: CGPoint, _ radius: CGFloat) -> Path {

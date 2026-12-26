@@ -36,7 +36,7 @@ struct ProgressChart: View {
             if metric == .speed {
                 HStack(spacing: 14) {
                     key("Max", .snow)
-                    key("Avg", .ice)
+                    key("Avg", .babyBlue)
                 }
             }
         }
