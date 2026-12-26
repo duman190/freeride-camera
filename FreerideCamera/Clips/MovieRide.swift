@@ -39,7 +39,6 @@ final class MovieRide: @unchecked Sendable {
 
     private func startLogging(from start: CMTime) {
         guard result == nil else { return }
-        timeline.record(hud.currentData, at: 0)
         // Event-driven listener eliminates the 30 Hz polling timer and aligns timestamps immediately on change.
         hud.setDataListener { [weak self] data in
             guard let self else { return }
@@ -49,6 +48,8 @@ final class MovieRide: @unchecked Sendable {
                 self.timeline.record(data, at: elapsed)
             }
         }
+        // Read after listening, so no change falls in between. Changes from now on wait in `queue`.
+        timeline.record(hud.currentData, at: 0)
     }
 
     private func ended(_ error: Error?) {

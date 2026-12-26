@@ -1,6 +1,6 @@
 # Test results, 2026-12-25
 
-## Unit tests: 43 of 43 passed
+## Unit tests: 45 of 45 passed
 
 iPhone 17 Pro simulator, iOS 26.3.
 
@@ -18,10 +18,12 @@ iPhone 17 Pro simulator, iOS 26.3.
 | HeadingTests.testCardinals | passed |
 | HeadingTests.testSmoothingCrossesNorth | passed |
 | HistoryTests.testAnotherResortOrLostSignalEndsTheRun | passed |
+| HistoryTests.testByTrailMatchesPerTrailInit | passed |
 | HistoryTests.testGPSNoiseAddsNothing | passed |
 | HistoryTests.testHistorySurvivesRelaunchAndDeletes | passed |
 | HistoryTests.testLiftsAndWaitingAreLeftOut | passed |
 | HistoryTests.testTrailsAreSplitAndCrossingsIgnored | passed |
+| MovieRideTests.testEveryChangeIsLoggedInOrder | passed |
 | PlacementTests.testHDRChoiceIsRememberedAndOldSettingsStillLoad | passed |
 | PlacementTests.testOverlayGlowsInHDR | passed |
 | PlacementTests.testOverlayIsUprightOnTurnedAndMirroredVideo | passed |

@@ -687,6 +687,51 @@ final class ExportTests: XCTestCase {
 }
 
 /// Apple's recorder stores 4K turned, mirrored and in HDR. The overlay has to come out upright and in the right colors.
+final class MovieRideTests: XCTestCase {
+    /// Stands in for the system's movie recorder.
+    private final class Recorder: CameraSource, @unchecked Sendable {
+        let previewLayer = CALayer(), mediaQueue = DispatchQueue(label: "test")
+        var onVideo: ((CVPixelBuffer, CMTime) -> Void)?, onAudio: ((CMSampleBuffer) -> Void)?, onState: ((CameraState) -> Void)?
+        var onZoom: ((CGFloat) -> Void)?, onInterruption: (() -> Void)?
+        let recordingSettings = RecordingSettings(video: nil, audio: nil), hasMovieRecorder = true
+        private var end: ((Error?) -> Void)?
+
+        func startMovie(to url: URL, metadata: [AVMetadataItem],
+                        onStart: @escaping @Sendable (CMTime) -> Void, onEnd: @escaping @Sendable (Error?) -> Void) {
+            end = onEnd
+            onStart(CMClockGetTime(CMClockGetHostTimeClock()))
+        }
+        func stopMovie() { end?(nil) }
+        func start() {}
+        func stop() {}
+        func flip() {}
+        func setQuality(_ quality: VideoQuality) {}
+        func setZoom(_ factor: CGFloat, animated: Bool) {}
+        func focus(at point: CGPoint) {}
+        func setOrientationLocked(_ locked: Bool) {}
+    }
+
+    /// Changes also arrive while the recording is starting; none may be lost.
+    func testEveryChangeIsLoggedInOrder() async throws {
+        for ride in 0..<20 {
+            let clip = try Clip.create(at: Date(timeIntervalSince1970: 3000 + Double(ride)))
+            defer { try? clip.delete() }
+            let hud = HUDEngine()
+            hud.update(HUDData(speedMPH: 0))
+            let recording = MovieRide(clip: clip, source: Recorder(), location: nil, hud: hud) {}
+            for speed in 1...40 { hud.update(HUDData(speedMPH: speed)) }
+            _ = try await withCheckedThrowingContinuation { next in recording.finish { next.resume(with: $0) } }
+            hud.update(HUDData(speedMPH: 99))
+
+            let entries = try JSONDecoder().decode(RideTimeline.self, from: Data(contentsOf: clip.timelineFile)).entries
+            let speeds = entries.compactMap(\.data.speedMPH), times = entries.map(\.time)
+            XCTAssertEqual(speeds, Array((speeds.first ?? 0)...40), "nothing skipped, and nothing after the end")
+            XCTAssertEqual(times.first, 0)
+            XCTAssertEqual(times, times.sorted())
+        }
+    }
+}
+
 final class PlacementTests: XCTestCase {
     private let long = 1920, short = 1080
 

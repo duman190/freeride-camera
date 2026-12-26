@@ -87,6 +87,8 @@ enum OverlayExporter {
         // Coordinates decode -> Metal -> encode circular buffer and cancellation without AVFoundation cross-thread races.
         private let condition = NSCondition()
         private var isCancelled = false
+        /// What went wrong first. The other queues then stop with a mere `CancellationError`.
+        private var failure: Error?
         private var decodeDone = false
         private var encodeDone = false
         private var ring: [PendingFrame?] = Array(repeating: nil, count: Pipeline.maxInFlight)
@@ -161,8 +163,9 @@ enum OverlayExporter {
         }
 
         /// Only raises a flag and wakes waiting workers: never touches reader/writer while worker threads are active.
-        func cancel() {
+        func cancel(because error: Error = CancellationError()) {
             condition.lock()
+            if failure == nil { failure = error }
             isCancelled = true
             condition.broadcast()
             condition.unlock()
@@ -196,7 +199,7 @@ enum OverlayExporter {
                 drainRemainingFrames()
                 reader.cancelReading()
                 writer.cancelWriting()
-                throw error
+                throw condition.withLock { failure } ?? error
             }
             if let trim { writer.endSession(atSourceTime: trim.end) }
             await writer.finishWriting()
@@ -207,7 +210,7 @@ enum OverlayExporter {
             try await withCheckedThrowingContinuation { continuation in
                 DispatchQueue(label: label, qos: .userInitiated).async {
                     let result = Result(catching: work)
-                    if case .failure = result { self.cancel() }  // wake sibling queues so none wait forever
+                    if case .failure(let error) = result { self.cancel(because: error) }  // wake sibling queues so none wait forever
                     continuation.resume(with: result)
                 }
             }
