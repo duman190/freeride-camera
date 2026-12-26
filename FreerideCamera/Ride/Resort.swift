@@ -129,9 +129,14 @@ final class Resort: Decodable, Sendable {
             y: (coordinate.latitude - center.latitude) * 111_320.0)
     }
 
+    /// Fast containment check using cached bounding box before polygon ray-casting.
+    func contains(_ point: CGPoint) -> Bool {
+        boundaryBounds.contains(point) && Geometry.contains(boundary, point)
+    }
+
     /// Zero inside the boundary, otherwise metres to its edge.
     func distanceOutside(_ point: CGPoint) -> CGFloat {
-        Geometry.contains(boundary, point) ? 0 : Geometry.distance(from: point, to: boundary)
+        contains(point) ? 0 : Geometry.distance(from: point, to: boundary)
     }
 
     /// Closest squared distance to any lift or run, pruned by line bounding boxes.

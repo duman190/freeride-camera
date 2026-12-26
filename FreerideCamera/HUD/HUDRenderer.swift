@@ -1,5 +1,6 @@
 import Accelerate
 import CoreText
+import os
 import UIKit
 
 /// Draws the HUD. The preview and the recorded video both use its output, so they always match.
@@ -27,14 +28,113 @@ final class HUDRenderer {
     private let insets: UIEdgeInsets
     private var tiles: [Corner: (content: Content, tile: HUDTile)] = [:]
 
+    /// Recycles page-faulted BGRA buffers once their `CGImage` is released, avoiding Darwin `vm_allocate` + page-fault storms on 4K ticks.
+    private final class BufferPool: @unchecked Sendable {
+        private let buckets = OSAllocatedUnfairLock(uncheckedState: [Int: [UnsafeMutableRawPointer]]())
+
+        deinit {
+            let lists = buckets.withLockUnchecked { state -> [[UnsafeMutableRawPointer]] in
+                defer { state.removeAll() }
+                return Array(state.values)
+            }
+            for list in lists {
+                for ptr in list { ptr.deallocate() }
+            }
+        }
+
+        func acquire(byteCount: Int) -> UnsafeMutableRawPointer {
+            if let reused = buckets.withLockUnchecked({ state -> UnsafeMutableRawPointer? in
+                guard var list = state[byteCount], let ptr = list.popLast() else { return nil }
+                state[byteCount] = list
+                return ptr
+            }) {
+                return reused
+            }
+            return UnsafeMutableRawPointer.allocate(byteCount: byteCount, alignment: 64)
+        }
+
+        func release(_ ptr: UnsafeMutableRawPointer, byteCount: Int) {
+            let shouldFree = buckets.withLockUnchecked { state -> Bool in
+                var list = state[byteCount] ?? []
+                if list.count >= 4 { return true }
+                list.append(ptr)
+                state[byteCount] = list
+                return false
+            }
+            if shouldFree { ptr.deallocate() }
+        }
+
+        func wrapBGRA(_ ptr: UnsafeMutableRawPointer, width: Int, height: Int) -> CGImage {
+            let byteCount = width * height * 4
+            let box = Unmanaged.passRetained(self).toOpaque()
+            let provider = CGDataProvider(dataInfo: box, data: ptr, size: byteCount) { info, data, size in
+                guard let info else {
+                    UnsafeMutableRawPointer(mutating: data).deallocate()
+                    return
+                }
+                let pool = Unmanaged<BufferPool>.fromOpaque(info).takeRetainedValue()
+                pool.release(UnsafeMutableRawPointer(mutating: data), byteCount: size)
+            }!
+            return CGImage(width: width, height: height, bitsPerComponent: 8, bitsPerPixel: 32,
+                           bytesPerRow: width * 4, space: HUDRenderer.srgbSpace,
+                           bitmapInfo: HUDRenderer.bgraBitmapInfo,
+                           provider: provider, decode: nil, shouldInterpolate: true, intent: .defaultIntent)!
+        }
+    }
+
+    private struct CachedBGRA {
+        let data: Data
+        let width: Int
+        let height: Int
+        let minX: Int
+        let maxX: Int
+        let minY: Int
+        let maxY: Int
+
+        init(image: CGImage) {
+            let w = image.width
+            let h = image.height
+            let raw = (image.dataProvider?.data as Data?) ?? Data(count: w * h * 4)
+            var x0 = w, x1 = 0, y0 = h, y1 = 0
+            raw.withUnsafeBytes { (buf: UnsafeRawBufferPointer) in
+                let p = buf.bindMemory(to: UInt8.self)
+                for y in 0..<h {
+                    let row = y * w * 4
+                    var rowHit = false
+                    for x in 0..<w {
+                        if p[row + x * 4 + 3] != 0 {
+                            if x < x0 { x0 = x }
+                            if x + 1 > x1 { x1 = x + 1 }
+                            rowHit = true
+                        }
+                    }
+                    if rowHit {
+                        if y < y0 { y0 = y }
+                        y1 = y + 1
+                    }
+                }
+            }
+            width = w
+            height = h
+            data = raw
+            if x0 < x1 && y0 < y1 {
+                minX = x0; maxX = x1; minY = y0; maxY = y1
+            } else {
+                minX = 0; maxX = 0; minY = 0; maxY = 0
+            }
+        }
+    }
+
     // Cached static/reusable sprites & raw BGRA buffers so heading updates at 15 Hz cost ~1 ms even at 4K.
     private var mapBase: (key: MapView, image: CGImage, small: CGImage)?
     private var mapStatic: (key: MapStaticKey, data: Data, width: Int, height: Int)?
     private var mapArrowSprite: CGImage?
     private var mapDotSprite: CGImage?
-    private var slopeNumber: (slope: Int?, data: Data)?
-    private var compassStrip: CGImage?
-    private var compassPointer: CGImage?
+    private var slopeNumber: (slope: Int?, data: Data?)?
+    private var compassStrip: (image: CGImage, minY: Int, maxY: Int)?
+    private var compassPointer: CachedBGRA?
+    private var stripFadeMask: (width: Int, mask: CGImage)?
+    private let bufferPool = BufferPool()
     private let haloEngine = FastHaloEngine()
 
     /// Room around each tile for its glow.
@@ -268,7 +368,7 @@ final class HUDRenderer {
 
         // The number changes once a second at most, the heading 15 times.
         if slopeNumber == nil || slopeNumber?.slope != slope {
-            var data = Data(count: outW * outH * 4)
+            var data: Data?
             if let slope {
                 let image = glowing(size: area.size, scale: scale) { _ in
                     let font = Self.font(64, .bold), baseline = box.minY + 50
@@ -283,22 +383,76 @@ final class HUDRenderer {
             slopeNumber = (slope, data)
         }
 
-        let outBuf = NSMutableData(data: slopeNumber!.data)
-        if let heading {
-            let ctx = Self.makeBGRAContext(width: outW, height: outH, scale: scale, data: outBuf.mutableBytes)
-            ctx.interpolationQuality = .low
-            let strip = makeCompassStrip(), pointer = makeCompassPointer()
-            let stripTop = box.maxY - Self.stripHeight
-
-            // Fade out at both ends.
-            ctx.saveGState()
-            ctx.clip(to: CGRect(x: 0, y: stripTop - Self.bleed, width: area.width, height: Self.stripHeight + 2 * Self.bleed), mask: Self.stripFade)
-            let x = box.midX - (CGFloat(heading) + Self.stripMargin) * Self.pointsPerDegree
-            Self.stamp(strip.image, in: CGRect(origin: CGPoint(x: x, y: stripTop - Self.bleed), size: strip.size), context: ctx)
-            ctx.restoreGState()
-            Self.stamp(pointer, in: CGRect(x: box.midX - 28, y: stripTop - 28, width: 56, height: 56), context: ctx)
+        let byteCount = outW * outH * 4
+        let outPtr = bufferPool.acquire(byteCount: byteCount)
+        if let baseData = slopeNumber?.data, baseData.count == byteCount {
+            baseData.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
+                _ = memcpy(outPtr, raw.baseAddress!, byteCount)
+            }
+        } else {
+            memset(outPtr, 0, byteCount)
         }
-        let result = makeTile(image: Self.wrapBGRA(outBuf, width: outW, height: outH), pixels: pixels)
+
+        if let heading {
+            let strip = makeCompassStrip()
+            let pointer = makeCompassPointer()
+            let stripTop = box.maxY - Self.stripHeight
+            let stripRectY = stripTop - Self.bleed
+            let activeH = strip.maxY - strip.minY
+
+            // 1. Draw ONLY the visible middle 76% (12%..88%) & active vertical band through CG's NEON masked blitter.
+            if activeH > 0 {
+                let visMinPx = max(0, Int(floor(0.12 * CGFloat(outW))))
+                let visMaxPx = min(outW, Int(ceil(0.88 * CGFloat(outW))))
+                let visW = max(1, visMaxPx - visMinPx)
+                let xPts = box.midX - (CGFloat(heading) + Self.stripMargin) * Self.pointsPerDegree
+                let cropXPx = Int((CGFloat(visMinPx) - xPts * scale).rounded())
+                let clampedCropX = max(0, min(strip.image.width - visW, cropXPx))
+                let visRect = CGRect(
+                    x: CGFloat(visMinPx) / scale,
+                    y: stripRectY + CGFloat(strip.minY) / scale,
+                    width: CGFloat(visW) / scale,
+                    height: CGFloat(activeH) / scale
+                )
+                let ctx = Self.makeBGRAContext(width: outW, height: outH, scale: scale, data: outPtr)
+                ctx.interpolationQuality = .none
+                ctx.saveGState()
+                ctx.clip(to: visRect, mask: makeStripFadeMask(width: visW))
+                if let slice = strip.image.cropping(to: CGRect(x: clampedCropX, y: strip.minY, width: visW, height: activeH)) {
+                    Self.stamp(slice, in: visRect, context: ctx)
+                }
+                ctx.restoreGState()
+            }
+
+            // 2. Hardware NEON premultiplied blend of ONLY the pointer's tight non-zero bounding box.
+            let ptrDstX0 = Int(((box.midX - 28) * scale).rounded())
+            let ptrDstY0 = Int(((stripTop - 28) * scale).rounded())
+            let yStart = max(pointer.minY, -ptrDstY0)
+            let yEnd = min(pointer.maxY, outH - ptrDstY0)
+            let xStart = max(pointer.minX, -ptrDstX0)
+            let xEnd = min(pointer.maxX, outW - ptrDstX0)
+            if yStart < yEnd && xStart < xEnd {
+                pointer.data.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
+                    let srcBase = UnsafeMutableRawPointer(mutating: raw.baseAddress!)
+                    let srcOff = (yStart * pointer.width + xStart) * 4
+                    let dstOff = ((ptrDstY0 + yStart) * outW + (ptrDstX0 + xStart)) * 4
+                    var srcBuf = vImage_Buffer(
+                        data: srcBase.advanced(by: srcOff),
+                        height: vImagePixelCount(yEnd - yStart),
+                        width: vImagePixelCount(xEnd - xStart),
+                        rowBytes: pointer.width * 4
+                    )
+                    var dstBuf = vImage_Buffer(
+                        data: outPtr.advanced(by: dstOff),
+                        height: vImagePixelCount(yEnd - yStart),
+                        width: vImagePixelCount(xEnd - xStart),
+                        rowBytes: outW * 4
+                    )
+                    vImagePremultipliedAlphaBlend_BGRA8888(&srcBuf, &dstBuf, &dstBuf, vImage_Flags(kvImageNoFlags))
+                }
+            }
+        }
+        let result = makeTile(image: bufferPool.wrapBGRA(outPtr, width: outW, height: outH), pixels: pixels)
         tiles[.slope] = (content, result)
         return result
     }
@@ -312,19 +466,25 @@ final class HUDRenderer {
         context.restoreGState()
     }
 
-    private static let stripFade: CGImage = {
-        let context = CGContext(data: nil, width: 256, height: 1, bitsPerComponent: 8, bytesPerRow: 256,
+    /// Exact-width 1D fade mask for the visible 12%..88% window (maps original [0.12, 0.34, 0.66, 0.88] -> [0, 0.2895, 0.7105, 1]).
+    private func makeStripFadeMask(width: Int) -> CGImage {
+        if let cached = stripFadeMask, cached.width == width { return cached.mask }
+        let context = CGContext(data: nil, width: width, height: 1, bitsPerComponent: 8, bytesPerRow: width,
                                 space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGImageAlphaInfo.none.rawValue)!
-        let grays: [CGFloat] = [0, 0, 1, 1, 0, 0]
+        let grays: [CGFloat] = [0, 1, 1, 0]
+        let ramp = (0.34 - 0.12) / (0.88 - 0.12)
         let gradient = CGGradient(colorsSpace: CGColorSpaceCreateDeviceGray(),
-                                  colors: grays.map { CGColor(gray: $0, alpha: 1) } as CFArray, locations: [0, 0.12, 0.34, 0.66, 0.88, 1])!
-        context.drawLinearGradient(gradient, start: .zero, end: CGPoint(x: 256, y: 0), options: [])
-        return context.makeImage()!
-    }()
+                                  colors: grays.map { CGColor(gray: $0, alpha: 1) } as CFArray,
+                                  locations: [0, ramp, 1 - ramp, 1])!
+        context.drawLinearGradient(gradient, start: .zero, end: CGPoint(x: width, y: 0), options: [])
+        let mask = context.makeImage()!
+        stripFadeMask = (width, mask)
+        return mask
+    }
 
-    private func makeCompassStrip() -> (image: CGImage, size: CGSize) {
+    private func makeCompassStrip() -> (image: CGImage, minY: Int, maxY: Int) {
+        if let compassStrip { return compassStrip }
         let size = CGSize(width: (360 + 2 * Self.stripMargin) * Self.pointsPerDegree, height: Self.stripHeight + 2 * Self.bleed)
-        if let compassStrip { return (compassStrip, size) }
         let image = glowing(size: size, scale: scale) { context in
             UIColor.white.set()
             context.setLineCap(.round)
@@ -341,11 +501,34 @@ final class HUDRenderer {
                 label.draw(at: CGPoint(x: x - label.size().width / 2, y: Self.bleed + 26 - label.size().height / 2))
             }
         }
-        compassStrip = image
-        return (image, size)
+        // Compute tight vertical non-zero row bounds once so each heading tick crops vertically as well as horizontally.
+        var minY = 0, maxY = image.height
+        if let raw = image.dataProvider?.data as Data? {
+            let w = image.width, h = image.height
+            var y0 = h, y1 = 0
+            raw.withUnsafeBytes { (buf: UnsafeRawBufferPointer) in
+                let p = buf.bindMemory(to: UInt8.self)
+                // Sample a single full 90° period (~500px wide) to find vertical bounds quickly.
+                let sampleEnd = min(w, Int((220 * scale).rounded()))
+                for y in 0..<h {
+                    let row = y * w * 4
+                    for x in stride(from: 0, to: sampleEnd, by: 2) {
+                        if p[row + x * 4 + 3] != 0 {
+                            if y < y0 { y0 = y }
+                            y1 = y + 1
+                            break
+                        }
+                    }
+                }
+            }
+            if y0 < y1 { minY = y0; maxY = y1 }
+        }
+        let cached = (image, minY, maxY)
+        compassStrip = cached
+        return cached
     }
 
-    private func makeCompassPointer() -> CGImage {
+    private func makeCompassPointer() -> CachedBGRA {
         if let compassPointer { return compassPointer }
         let image = glowing(size: CGSize(width: 56, height: 56), scale: scale) { _ in
             UIColor.white.set()
@@ -356,8 +539,9 @@ final class HUDRenderer {
             pointer.close()
             pointer.fill()
         }
-        compassPointer = image
-        return image
+        let cached = CachedBGRA(image: image)
+        compassPointer = cached
+        return cached
     }
 
     // MARK: Map (cached glowing static map + zero-copy buffer wrap + pre-rendered rotating arrow sprite)
@@ -487,9 +671,13 @@ final class HUDRenderer {
             }
         }
 
-        // Single memcpy of cached static map + stamp tiny rotated glowing marker + zero-copy CGImage wrap!
-        let outBuf = NSMutableData(data: mapStatic!.data)
-        let ctx = Self.makeBGRAContext(width: outW, height: outH, scale: scale, data: outBuf.mutableBytes)
+        // Pooled memcpy of cached static map (avoids 5.4 MB vm_allocate page-fault storms) + stamp tiny rotated marker.
+        let byteCount = outW * outH * 4
+        let outPtr = bufferPool.acquire(byteCount: byteCount)
+        mapStatic!.data.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
+            _ = memcpy(outPtr, raw.baseAddress!, byteCount)
+        }
+        let ctx = Self.makeBGRAContext(width: outW, height: outH, scale: scale, data: outPtr)
         ctx.interpolationQuality = .low
         ctx.saveGState()
         ctx.translateBy(x: dot.x, y: dot.y)
@@ -505,7 +693,7 @@ final class HUDRenderer {
         }
         ctx.restoreGState()
 
-        let result = makeTile(image: Self.wrapBGRA(outBuf, width: outW, height: outH), pixels: pixels)
+        let result = makeTile(image: bufferPool.wrapBGRA(outPtr, width: outW, height: outH), pixels: pixels)
         tiles[.map] = (content, result)
         return result
     }

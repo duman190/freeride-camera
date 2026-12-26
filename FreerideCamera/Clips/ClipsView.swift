@@ -5,6 +5,7 @@ import SwiftUI
 struct ClipsView: View {
     let model: CameraModel
     @State private var clips: [Clip] = []
+    @State private var clipIDs: [Clip.ID] = []
     @State private var loaded = false
     @State private var path: [Clip] = []
     @State private var isSelecting = false
@@ -50,6 +51,9 @@ struct ClipsView: View {
                 ClipPlayer(clip: clip, model: model) { Task { await load() } }
             }
             .task { await load() }
+            .task(id: isSelecting) {
+                if isSelecting { await loadMissingSizes() }
+            }
             // Photos may have changed while another app was open.
             .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in Task { await load() } }
             .alert("FreerideCam", isPresented: Binding(get: { model.message != nil }, set: { if !$0 { model.message = nil } })) {
@@ -132,11 +136,21 @@ struct ClipsView: View {
 
     private func load() async {
         clips = await Clip.loadAll()
+        clipIDs = clips.map(\.id)
         loaded = true
-        let clips = clips
-        sizes = await Task.detached(priority: .utility) {
-            Dictionary(uniqueKeysWithValues: clips.map { ($0.id, $0.size) })
+        let validIDs = Set(clipIDs)
+        sizes = sizes.filter { validIDs.contains($0.key) }
+        if isSelecting { await loadMissingSizes() }
+    }
+
+    /// Scans clip sizes lazily only when Select mode is active, avoiding directory scans on normal gallery opens.
+    private func loadMissingSizes() async {
+        let missing = clips.filter { sizes[$0.id] == nil }
+        guard !missing.isEmpty else { return }
+        let computed = await Task.detached(priority: .utility) {
+            Dictionary(uniqueKeysWithValues: missing.map { ($0.id, $0.size) })
         }.value
+        sizes.merge(computed) { _, new in new }
     }
 
     private func deleted() {
@@ -154,7 +168,7 @@ struct ClipsView: View {
         case .began:
             guard let index = index(at: point), index < clips.count else { return }
             isSelecting = true
-            selection.startSwipe(at: index, in: clips.map(\.id))
+            selection.startSwipe(at: index, in: clipIDs)
             finger = point
         case .moved:
             guard finger != nil else { return }
@@ -168,7 +182,7 @@ struct ClipsView: View {
 
     private func followFinger() {
         guard let finger, let index = index(at: finger) else { return }
-        selection.continueSwipe(to: index, in: clips.map(\.id))
+        selection.continueSwipe(to: index, in: clipIDs)
     }
 
     /// Counts on past the last video, so a swipe below it reaches it.

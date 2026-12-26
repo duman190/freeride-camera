@@ -44,22 +44,100 @@ struct RideStats: Equatable, Sendable {
 
     /// With `trail`, counts only the parts ridden on it.
     init(_ descents: [Descent], trail: String? = nil) {
+        let calendar = Calendar.current
         var dates = Set<Date>()
         for descent in descents {
-            let pieces = trail == nil ? descent.pieces : descent.pieces.filter { $0.trail == trail }
-            guard !pieces.isEmpty else { continue }
+            var matched = false
+            var verticalM = 0.0
+            var maxSpeedMS = 0.0
+            var metres = 0.0
+            var moving = 0.0
+            var runSteepest: Int?
+            for piece in descent.pieces {
+                if let trail, piece.trail != trail { continue }
+                matched = true
+                verticalM += piece.vertical
+                if piece.maxSpeed > maxSpeedMS { maxSpeedMS = piece.maxSpeed }
+                metres += piece.metres
+                moving += piece.movingSeconds
+                if let slope = piece.steepest {
+                    runSteepest = max(runSteepest ?? 0, slope)
+                }
+            }
+            guard matched else { continue }
             runs += 1
-            dates.insert(Calendar.current.startOfDay(for: descent.start))
-            let vertical = pieces.reduce(0) { $0 + $1.vertical } * 3.28084
+            dates.insert(calendar.startOfDay(for: descent.start))
+            let vertical = verticalM * 3.28084
             verticalFeet += vertical
-            bestRunVerticalFeet = max(bestRunVerticalFeet, vertical)
-            maxMPH = max(maxMPH, (pieces.map(\.maxSpeed).max() ?? 0) * 2.236936)
-            miles += pieces.reduce(0) { $0 + $1.metres } / 1609.344
-            movingSeconds += pieces.reduce(0) { $0 + $1.movingSeconds }
-            if let slope = pieces.compactMap(\.steepest).max() { steepest = max(steepest ?? 0, slope) }
-            topAltitudeFeet = max(topAltitudeFeet, descent.topAltitude * 3.28084)
+            if vertical > bestRunVerticalFeet { bestRunVerticalFeet = vertical }
+            let mph = maxSpeedMS * 2.236936
+            if mph > maxMPH { maxMPH = mph }
+            miles += metres / 1609.344
+            movingSeconds += moving
+            if let slope = runSteepest { steepest = max(steepest ?? 0, slope) }
+            let alt = descent.topAltitude * 3.28084
+            if alt > topAltitudeFeet { topAltitudeFeet = alt }
         }
         days = dates.count
+    }
+
+    /// Computes stats for every named trail in one single pass (O(total pieces) instead of O(trails * descents * pieces)).
+    static func byTrail(in descents: [Descent]) -> [(name: String, stats: RideStats)] {
+        struct Accumulator {
+            var stats = RideStats([])
+            var dates = Set<Date>()
+        }
+        struct RunTotals {
+            var verticalM = 0.0
+            var maxSpeedMS = 0.0
+            var metres = 0.0
+            var moving = 0.0
+            var steepest: Int?
+        }
+
+        let calendar = Calendar.current
+        var byName: [String: Accumulator] = [:]
+        var runByTrail: [String: RunTotals] = [:]
+
+        for descent in descents {
+            runByTrail.removeAll(keepingCapacity: true)
+            for piece in descent.pieces {
+                guard let name = piece.trail else { continue }
+                var totals = runByTrail[name] ?? RunTotals()
+                totals.verticalM += piece.vertical
+                if piece.maxSpeed > totals.maxSpeedMS { totals.maxSpeedMS = piece.maxSpeed }
+                totals.metres += piece.metres
+                totals.moving += piece.movingSeconds
+                if let slope = piece.steepest {
+                    totals.steepest = max(totals.steepest ?? 0, slope)
+                }
+                runByTrail[name] = totals
+            }
+            guard !runByTrail.isEmpty else { continue }
+            let day = calendar.startOfDay(for: descent.start)
+            let topAlt = descent.topAltitude * 3.28084
+            for (name, totals) in runByTrail {
+                var acc = byName[name] ?? Accumulator()
+                acc.stats.runs += 1
+                acc.dates.insert(day)
+                let vertical = totals.verticalM * 3.28084
+                acc.stats.verticalFeet += vertical
+                if vertical > acc.stats.bestRunVerticalFeet { acc.stats.bestRunVerticalFeet = vertical }
+                let mph = totals.maxSpeedMS * 2.236936
+                if mph > acc.stats.maxMPH { acc.stats.maxMPH = mph }
+                acc.stats.miles += totals.metres / 1609.344
+                acc.stats.movingSeconds += totals.moving
+                if let slope = totals.steepest { acc.stats.steepest = max(acc.stats.steepest ?? 0, slope) }
+                if topAlt > acc.stats.topAltitudeFeet { acc.stats.topAltitudeFeet = topAlt }
+                byName[name] = acc
+            }
+        }
+
+        return byName.map { name, acc in
+            var stats = acc.stats
+            stats.days = acc.dates.count
+            return (name: name, stats: stats)
+        }.sorted { ($0.stats.runs, $0.stats.verticalFeet) > ($1.stats.runs, $1.stats.verticalFeet) }
     }
 }
 
@@ -194,6 +272,10 @@ final class RideHistory {
         return formatter
     }()
 
+    /// Serial background queue shared by both `save` and `read` so disk I/O never blocks `@MainActor`
+    /// while preserving strict FIFO ordering across immediate reloads.
+    private nonisolated static let ioQueue = DispatchQueue(label: "ride.history.io", qos: .utility)
+
     @ObservationIgnored private let folder: URL
     @ObservationIgnored private var detector = DescentDetector()
     @ObservationIgnored private var savedAt = Date.distantPast
@@ -213,13 +295,18 @@ final class RideHistory {
     func load() async {
         guard !isLoaded else { return }
         let folder = folder
-        let saved = await Task.detached(priority: .userInitiated) { Self.read(folder) }.value
+        let saved: [Descent] = await withCheckedContinuation { continuation in
+            Self.ioQueue.async { continuation.resume(returning: Self.read(folder)) }
+        }
         guard !isLoaded else { return }
         isLoaded = true
         let known = Set(descents.map(\.id))
         descents = (descents + saved.filter { !known.contains($0.id) }).sorted { $0.start > $1.start }
         // Anything finished while loading was not written yet.
-        for day in Set(descents.filter { known.contains($0.id) }.map(\.start)) { save(dayOf: day) }
+        let calendar = Calendar.current
+        for day in Set(descents.filter { known.contains($0.id) }.map { calendar.startOfDay(for: $0.start) }) {
+            save(dayOf: day)
+        }
     }
 
     func add(_ fix: DescentDetector.Fix) {
@@ -239,7 +326,8 @@ final class RideHistory {
     func delete(_ removed: [Descent]) {
         let ids = Set(removed.map(\.id))
         descents.removeAll { ids.contains($0.id) }
-        for day in Set(removed.map { Calendar.current.startOfDay(for: $0.start) }) { save(dayOf: day) }
+        let calendar = Calendar.current
+        for day in Set(removed.map { calendar.startOfDay(for: $0.start) }) { save(dayOf: day) }
     }
 
     private func store(_ descent: Descent) {
@@ -253,17 +341,21 @@ final class RideHistory {
 
     private func save(dayOf date: Date) {
         guard isLoaded else { return }  // writing now would replace a day that isn't read yet
-        let day = Calendar.current.startOfDay(for: date)
+        let calendar = Calendar.current
+        let day = calendar.startOfDay(for: date)
         let file = folder.appending(path: Self.fileName.string(from: day))
-        let rides = descents.filter { Calendar.current.isDate($0.start, inSameDayAs: day) }
-        if rides.isEmpty {
-            try? FileManager.default.removeItem(at: file)
-            return
+        let rides = descents.filter { calendar.isDate($0.start, inSameDayAs: day) }
+        let folder = folder
+        Self.ioQueue.async {
+            if rides.isEmpty {
+                try? FileManager.default.removeItem(at: file)
+                return
+            }
+            try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            let encoder = JSONEncoder()
+            encoder.dateEncodingStrategy = .iso8601
+            try? encoder.encode(rides).write(to: file, options: .atomic)
         }
-        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-        let encoder = JSONEncoder()
-        encoder.dateEncodingStrategy = .iso8601
-        try? encoder.encode(rides).write(to: file, options: .atomic)
     }
 
     private nonisolated static func read(_ folder: URL) -> [Descent] {

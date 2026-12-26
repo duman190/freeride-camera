@@ -1,4 +1,5 @@
 import AVFoundation
+import os
 import UIKit
 import VideoToolbox
 
@@ -18,13 +19,25 @@ struct Clip: Identifiable, Hashable, Sendable {
     var thumbnailFile: URL { folder.appending(path: ".thumbnail.jpg") }
 
     /// The video's place in Photos, and its size in bytes.
-    private struct PhotoLink: Codable {
+    private struct PhotoLink: Codable, Sendable {
         let id: String
         let size: Int64
     }
+    /// In-memory cache of `.photo.json` by folder path so listing, sizing, and deleting avoid 4x redundant disk reads.
+    private static let photoLinkCache = OSAllocatedUnfairLock<[String: PhotoLink?]>(initialState: [:])
+    private static func clearPhotoLinkCache() {
+        photoLinkCache.withLock { $0.removeAll(keepingCapacity: true) }
+    }
+
     private var photoLinkFile: URL { folder.appending(path: ".photo.json") }
     private var photoLink: PhotoLink? {
-        (try? Data(contentsOf: photoLinkFile)).flatMap { try? JSONDecoder().decode(PhotoLink.self, from: $0) }
+        let key = folder.path
+        if let cached = Self.photoLinkCache.withLock({ $0[key] }) {
+            return cached
+        }
+        let decoded = (try? Data(contentsOf: photoLinkFile)).flatMap { try? JSONDecoder().decode(PhotoLink.self, from: $0) }
+        Self.photoLinkCache.withLock { $0[key] = decoded }
+        return decoded
     }
 
     var hasLocalVideo: Bool { FileManager.default.fileExists(atPath: cleanVideo.path) }
@@ -57,12 +70,19 @@ struct Clip: Identifiable, Hashable, Sendable {
         }
         let bytes = Int64((try? cleanVideo.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
         let linkFile = photoLinkFile
+        let cacheKey = folder.path
         do {
             try await PhotoLibrary.move(cleanVideo, name: title) { id in
-                try? JSONEncoder().encode(PhotoLink(id: id, size: bytes)).write(to: linkFile, options: .atomic)
+                let link = PhotoLink(id: id, size: bytes)
+                if (try? JSONEncoder().encode(link).write(to: linkFile, options: .atomic)) != nil {
+                    Self.photoLinkCache.withLock { $0[cacheKey] = link }
+                } else {
+                    _ = Self.photoLinkCache.withLock { $0.removeValue(forKey: cacheKey) }
+                }
             }
         } catch {
             try? FileManager.default.removeItem(at: linkFile)
+            Self.photoLinkCache.withLock { $0[cacheKey] = .some(nil) }
             throw error
         }
         // Without a readable link the ride couldn't find its video again, so then it keeps its own.
@@ -104,25 +124,42 @@ struct Clip: Identifiable, Hashable, Sendable {
     static func all() -> [Clip] {
         let folders = (try? FileManager.default.contentsOfDirectory(
             at: .documentsDirectory, includingPropertiesForKeys: nil)) ?? []
-        return folders.map(Clip.init).filter { $0.hasLocalVideo || $0.photoID != nil }.sorted { $0.id > $1.id }
+        return folders.map(Clip.init).filter { $0.hasLocalVideo || $0.photoLink != nil }.sorted { $0.id > $1.id }
     }
 
     /// Reads off the main thread, and leaves out rides whose video was deleted from Photos. Their data stays,
     /// so they come back if the video is recovered there.
     static func loadAll() async -> [Clip] {
         await Task.detached(priority: .userInitiated) {
-            let clips = all()
-            guard PhotoLibrary.canRead else { return clips }
-            let ids = clips.map(\.photoID)
-            let existing = PhotoLibrary.existing(ids.compactMap { $0 })
-            return zip(clips, ids).filter { $1.map(existing.contains) ?? true }.map(\.0)
+            clearPhotoLinkCache()
+            let folders = (try? FileManager.default.contentsOfDirectory(
+                at: .documentsDirectory, includingPropertiesForKeys: nil)) ?? []
+            var entries: [(clip: Clip, photoID: String?)] = []
+            entries.reserveCapacity(folders.count)
+            for folder in folders {
+                let clip = Clip(folder: folder)
+                if clip.hasLocalVideo {
+                    entries.append((clip, nil))
+                } else if let id = clip.photoLink?.id {
+                    entries.append((clip, id))
+                }
+            }
+            entries.sort { $0.clip.id > $1.clip.id }
+            guard PhotoLibrary.canRead else { return entries.map(\.clip) }
+            let photoIDs = entries.compactMap(\.photoID)
+            guard !photoIDs.isEmpty else { return entries.map(\.clip) }
+            let existing = PhotoLibrary.existing(photoIDs)
+            return entries.compactMap { entry in
+                entry.photoID.map(existing.contains) ?? true ? entry.clip : nil
+            }
         }.value
     }
 
     /// Bytes this clip takes on the phone, in the app and in Photos.
     var size: Int64 {
         let files = (try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: [.fileSizeKey])) ?? []
-        return files.reduce(photoID == nil ? 0 : photoLink?.size ?? 0) { $0 + Int64((try? $1.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0) }
+        let photoBytes: Int64 = hasLocalVideo ? 0 : (photoLink?.size ?? 0)
+        return files.reduce(photoBytes) { $0 + Int64((try? $1.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0) }
     }
 
     /// Removes rides together with their videos in Photos. Nothing is removed if the user says no to iOS.
@@ -134,6 +171,8 @@ struct Clip: Identifiable, Hashable, Sendable {
 
     func delete() throws {
         Self.thumbnailCache.removeObject(forKey: id as NSString)
+        let key = folder.path
+        _ = Self.photoLinkCache.withLock { $0.removeValue(forKey: key) }
         try FileManager.default.removeItem(at: folder)
     }
 

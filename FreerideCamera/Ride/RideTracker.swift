@@ -129,7 +129,7 @@ final class RideTracker: NSObject {
     /// Only good fixes inside the resort count, so the drive up the mountain and GPS glitches stay out of the records.
     private func addToHistory(_ location: CLLocation) {
         guard let map = data.map, let metres = altitude.metres, location.speed >= 0, location.speedAccuracy <= 3,
-              location.horizontalAccuracy <= 30, map.resort.distanceOutside(map.position) == 0 else { return }
+              location.horizontalAccuracy <= 30, map.resort.contains(map.position) else { return }
         history.add(.init(time: location.timestamp, resort: map.resort.name, trail: map.run, altitude: metres, speed: location.speed,
                           slope: data.slope))
     }

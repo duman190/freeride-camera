@@ -1,6 +1,7 @@
 import AVFoundation
 import CoreLocation
 import Observation
+import os
 import UIKit
 
 /// Connects the camera, the HUD and the recorder to the screen.
@@ -167,7 +168,7 @@ final class CameraModel {
             do {
                 if usesMovieRecorder {
                     recorderBox.movie = MovieRide(
-                        clip: try Clip.create(), source: source, location: location, data: { hud.currentData },
+                        clip: try Clip.create(), source: source, location: location, hud: hud,
                         endedEarly: { Task { @MainActor [weak self] in self?.stopRecording() } })
                     return
                 }
@@ -224,7 +225,7 @@ final class CameraModel {
         hud.setSize(previewHUDSize)
     }
 
-    /// Re-enables recording as soon as the file is closed; Photos takes it over in the background.
+    /// Re-enables recording as soon as the file is closed; thumbnail generation and Photos transfer continue in the background.
     private func handleFinished(_ result: Result<Clip, Error>) async {
         switch result {
         case .failure(let error):
@@ -233,9 +234,15 @@ final class CameraModel {
             makeOverlays()
         case .success(let clip):
             clip.isPending = true
-            thumbnail = await clip.thumbnail()
+            if let cached = clip.cachedThumbnail() {
+                thumbnail = cached
+            }
+            // Unlock the shutter button immediately instead of blocking on 4K HEVC thumbnail decoding.
             isSaving = false
             makeOverlays()
+            if clip.cachedThumbnail() == nil {
+                thumbnail = await clip.thumbnail()
+            }
             await moveToPhotos()
         }
     }
@@ -293,8 +300,17 @@ final class CameraModel {
         guard FileManager.default.fileExists(atPath: clip.folder.path) else { return true }  // deleted meanwhile
         do {
             if !FileManager.default.fileExists(atPath: clip.overlayVideo.path) {
+                let lastPercent = OSAllocatedUnfairLock(initialState: -1)
                 try await OverlayExporter.export(clip) { progress in
-                    Task { @MainActor [weak self] in self?.exportProgress = progress }
+                    let percent = Int((progress * 100).rounded(.down))
+                    let shouldPublish = lastPercent.withLock { last -> Bool in
+                        guard percent != last else { return false }
+                        last = percent
+                        return true
+                    }
+                    if shouldPublish {
+                        Task { @MainActor [weak self] in self?.exportProgress = progress }
+                    }
                 }
             }
         } catch {

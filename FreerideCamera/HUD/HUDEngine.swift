@@ -12,6 +12,7 @@ final class HUDEngine: Sendable {
         var isScheduled = false
         var frame: HUDFrame?
         var onFrame: (@Sendable (HUDFrame) -> Void)?
+        var onData: (@Sendable (HUDData) -> Void)?
     }
 
     private let queue = DispatchQueue(label: "hud.render", qos: .userInitiated)
@@ -22,6 +23,11 @@ final class HUDEngine: Sendable {
     /// Always-current HUD values, even when no full-res bitmap frame is needed (e.g. 4K live capture).
     var currentData: HUDData {
         state.withLockUnchecked { $0.data }
+    }
+
+    /// Event-driven data listener used by `MovieRide` so 4K logging avoids a 30 Hz polling timer.
+    func setDataListener(_ listener: (@Sendable (HUDData) -> Void)?) {
+        state.withLockUnchecked { $0.onData = listener }
     }
 
     /// The newest HUD for frames of `size` pixels, or nil while the first one of that size is being drawn.
@@ -43,12 +49,15 @@ final class HUDEngine: Sendable {
     }
 
     func update(_ data: HUDData) {
-        let changed = state.withLockUnchecked { state -> Bool in
-            if state.data == data && state.frame != nil { return false }
+        let (changed, listener) = state.withLockUnchecked { state -> (Bool, (@Sendable (HUDData) -> Void)?) in
+            if state.data == data && state.frame != nil { return (false, nil) }
             state.data = data
-            return true
+            return (true, state.onData)
         }
-        if changed { schedule() }
+        if changed {
+            listener?(data)
+            schedule()
+        }
     }
 
     func setSize(_ size: CGSize) {
@@ -118,6 +127,7 @@ final class HUDCompositor: @unchecked Sendable {
         let device: MTLDevice
         let queue: MTLCommandQueue
         let pipeline: MTLComputePipelineState
+        let hlgTilePipeline: MTLComputePipelineState
     }
 
     /// Compiled lazily on first draw (never during app launch) and reused across live recording & exports.
@@ -126,10 +136,12 @@ final class HUDCompositor: @unchecked Sendable {
               let queue = device.makeCommandQueue(),
               let library = try? device.makeLibrary(source: shaderSource, options: nil),
               let function = library.makeFunction(name: "compositeHUDTileNV12"),
-              let pipeline = try? device.makeComputePipelineState(function: function) else {
+              let pipeline = try? device.makeComputePipelineState(function: function),
+              let hlgFn = library.makeFunction(name: "convertHUDTileToHLG"),
+              let hlgPipeline = try? device.makeComputePipelineState(function: hlgFn) else {
             return nil
         }
-        return SharedMetal(device: device, queue: queue, pipeline: pipeline)
+        return SharedMetal(device: device, queue: queue, pipeline: pipeline, hlgTilePipeline: hlgPipeline)
     }()
 
     private var textureCache: CVMetalTextureCache?
@@ -137,12 +149,13 @@ final class HUDCompositor: @unchecked Sendable {
     private var fallbackContext: CIContext?
     private let colorSpace = CGColorSpace(name: CGColorSpace.itur_709)!
 
-    /// Caches uploaded GPU textures by `CGImage` identity and recycles evicted textures of matching dimensions
-    /// so 15 Hz HUD updates reuse GPU memory with zero `makeTexture` allocations.
-    private var tileTextures: [ObjectIdentifier: (image: CGImage, texture: MTLTexture)] = [:]
-    private var tileTextureOrder: [ObjectIdentifier] = []
-    private struct TextureSize: Hashable { let width: Int; let height: Int }
-    private var recycledTextures: [TextureSize: [MTLTexture]] = [:]
+    /// Caches uploaded GPU textures by (`CGImage` identity, HDR) and recycles evicted textures of matching dimensions
+    /// so 15 Hz HUD updates reuse GPU memory with zero `makeTexture` allocations and zero per-frame HDR pow/log math.
+    private struct TileCacheKey: Hashable { let id: ObjectIdentifier; let isHDR: Bool }
+    private var tileTextures: [TileCacheKey: (image: CGImage, texture: MTLTexture)] = [:]
+    private var tileTextureOrder: [TileCacheKey] = []
+    private struct TextureKey: Hashable { let width: Int; let height: Int; let isHDR: Bool }
+    private var recycledTextures: [TextureKey: [MTLTexture]] = [:]
 
     private func ensureTextureCache(for device: MTLDevice) -> CVMetalTextureCache? {
         if !cacheInitialized {
@@ -231,9 +244,19 @@ final class HUDCompositor: @unchecked Sendable {
             blit.endEncoding()
         }
 
-        // 2. Compute-blend ONLY the 4 disjoint corner rectangles reading from `src` and writing to `dst`
+        // 2. Prepare cached tile textures (for HDR, any brand-new tile runs a one-time sRGB -> HLG pass right here,
+        //    so repeated 60 fps frames never recompute pow/log/sqrt per pixel).
+        var resolvedTiles: [(tile: HUDTile, texture: MTLTexture)] = []
+        resolvedTiles.reserveCapacity(tiles.count)
+        for tile in tiles {
+            if let tileTex = texture(for: tile.image, isHDR: isHDR, metal: metal, commandBuffer: commandBuffer) {
+                resolvedTiles.append((tile, tileTex))
+            }
+        }
+
+        // 3. Compute-blend ONLY the 4 disjoint corner rectangles reading from `src` and writing to `dst`
         //    (avoids read_write texture cache barriers on Apple Silicon GPUs).
-        if !tiles.isEmpty, let compute = commandBuffer.makeComputeCommandEncoder() {
+        if !resolvedTiles.isEmpty, let compute = commandBuffer.makeComputeCommandEncoder() {
             compute.setComputePipelineState(metal.pipeline)
             compute.setTexture(srcY, index: 0)
             compute.setTexture(srcUV, index: 1)
@@ -244,8 +267,7 @@ final class HUDCompositor: @unchecked Sendable {
             let tgH = max(1, min(16, metal.pipeline.maxTotalThreadsPerThreadgroup / tgW))
             let threadsPerGroup = MTLSize(width: tgW, height: tgH, depth: 1)
 
-            for tile in tiles {
-                guard let tileTex = texture(for: tile.image, device: metal.device) else { continue }
+            for (tile, tileTex) in resolvedTiles {
                 let tw = tile.image.width
                 let th = tile.image.height
                 let origin = SIMD2<Int32>(Int32(tile.frame.minX.rounded()), Int32(tile.frame.minY.rounded()))
@@ -294,25 +316,8 @@ final class HUDCompositor: @unchecked Sendable {
         return commandBuffer
     }
 
-    private func texture(for image: CGImage, device: MTLDevice) -> MTLTexture? {
-        let key = ObjectIdentifier(image)
-        if let cached = tileTextures[key] { return cached.texture }
-
+    private func uploadBGRA(_ image: CGImage, into tex: MTLTexture) {
         let w = image.width, h = image.height
-        let sizeKey = TextureSize(width: w, height: h)
-        let tex: MTLTexture
-        if var bucket = recycledTextures[sizeKey], let reused = bucket.popLast() {
-            recycledTextures[sizeKey] = bucket
-            tex = reused
-        } else {
-            let desc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm, width: w, height: h, mipmapped: false)
-            desc.usage = .shaderRead
-            desc.storageMode = .shared
-            guard let created = device.makeTexture(descriptor: desc) else { return nil }
-            tex = created
-        }
-
-        // Fast zero-conversion path when CGImage is already premultiplied little-endian BGRA8 (as produced by HUDRenderer).
         let isNativeBGRA = image.bitsPerComponent == 8
             && image.bitsPerPixel == 32
             && image.alphaInfo == .premultipliedFirst
@@ -332,6 +337,48 @@ final class HUDCompositor: @unchecked Sendable {
             }
             tex.replace(region: MTLRegionMake2D(0, 0, w, h), mipmapLevel: 0, withBytes: rgba, bytesPerRow: w * 4)
         }
+    }
+
+    private func texture(for image: CGImage, isHDR: Bool, metal: SharedMetal, commandBuffer: MTLCommandBuffer) -> MTLTexture? {
+        let key = TileCacheKey(id: ObjectIdentifier(image), isHDR: isHDR)
+        if let cached = tileTextures[key] { return cached.texture }
+
+        let w = image.width, h = image.height
+        let sizeKey = TextureKey(width: w, height: h, isHDR: isHDR)
+        let tex: MTLTexture
+        if var bucket = recycledTextures[sizeKey], let reused = bucket.popLast() {
+            recycledTextures[sizeKey] = bucket
+            tex = reused
+        } else {
+            let desc = MTLTextureDescriptor.texture2DDescriptor(
+                pixelFormat: isHDR ? .rgba16Unorm : .bgra8Unorm, width: w, height: h, mipmapped: false)
+            desc.usage = isHDR ? [.shaderRead, .shaderWrite] : .shaderRead
+            desc.storageMode = isHDR ? .private : .shared
+            guard let created = metal.device.makeTexture(descriptor: desc) else { return nil }
+            tex = created
+        }
+
+        if isHDR {
+            // Upload BGRA8 into a fresh staging texture and convert once to premultiplied HLG on GPU.
+            let sDesc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm, width: w, height: h, mipmapped: false)
+            sDesc.usage = .shaderRead
+            sDesc.storageMode = .shared
+            guard let staging = metal.device.makeTexture(descriptor: sDesc),
+                  let enc = commandBuffer.makeComputeCommandEncoder() else { return nil }
+            uploadBGRA(image, into: staging)
+            enc.setComputePipelineState(metal.hlgTilePipeline)
+            enc.setTexture(staging, index: 0)
+            enc.setTexture(tex, index: 1)
+            let tgW = max(1, metal.hlgTilePipeline.threadExecutionWidth)
+            let tgH = max(1, min(16, metal.hlgTilePipeline.maxTotalThreadsPerThreadgroup / tgW))
+            enc.dispatchThreadgroups(
+                MTLSize(width: (w + tgW - 1) / tgW, height: (h + tgH - 1) / tgH, depth: 1),
+                threadsPerThreadgroup: MTLSize(width: tgW, height: tgH, depth: 1))
+            enc.endEncoding()
+            commandBuffer.addCompletedHandler { _ in withExtendedLifetime(staging) {} }
+        } else {
+            uploadBGRA(image, into: tex)
+        }
 
         tileTextures[key] = (image, tex)
         tileTextureOrder.append(key)
@@ -339,7 +386,7 @@ final class HUDCompositor: @unchecked Sendable {
         if tileTextureOrder.count > 16 {
             let evicted = tileTextureOrder.removeFirst()
             if let old = tileTextures.removeValue(forKey: evicted) {
-                let oldKey = TextureSize(width: old.texture.width, height: old.texture.height)
+                let oldKey = TextureKey(width: old.texture.width, height: old.texture.height, isHDR: evicted.isHDR)
                 var bucket = recycledTextures[oldKey] ?? []
                 if bucket.count < 4 {
                     bucket.append(old.texture)
@@ -397,6 +444,23 @@ final class HUDCompositor: @unchecked Sendable {
                    dot(l, float3(0.0164f, 0.0880f, 0.8956f)));
         l = pow(max(l, 0.0f) * 0.5f, 1.0f / 1.2f);
         return select(0.17883277f * log(max(12.0f * l - 0.28466892f, 1e-6f)) + 0.55991073f, sqrt(3.0f * l), l <= 1.0f / 12.0f);
+    }
+
+    /// Pre-converts one sRGB premultiplied BGRA8 HUD tile to premultiplied HLG RGBA16 once on tile upload
+    /// so 60 fps HDR video compositing skips per-pixel pow/log/sqrt completely.
+    kernel void convertHUDTileToHLG(
+        texture2d<float, access::read> srcTile [[texture(0)]],
+        texture2d<float, access::write> dstHLG [[texture(1)]],
+        uint2 gid [[thread_position_in_grid]]
+    ) {
+        if (gid.x >= dstHLG.get_width() || gid.y >= dstHLG.get_height()) { return; }
+        float4 s = srcTile.read(gid);
+        if (s.a > 0.001f) {
+            s.rgb = hudToHLG(saturate(s.rgb / s.a)) * s.a;
+        } else {
+            s = float4(0.0f);
+        }
+        dstHLG.write(s, gid);
     }
 
     kernel void compositeHUDTileNV12(
@@ -470,10 +534,7 @@ final class HUDCompositor: @unchecked Sendable {
             );
 
             float4 src = s[idx];
-            if (hdr) {
-                // Highlights may exceed 100%, so nothing is clipped.
-                if (src.a > 0.001f) { src.rgb = hudToHLG(saturate(src.rgb / src.a)) * src.a; }
-            } else {
+            if (!hdr) {
                 dstRGB = saturate(dstRGB);
             }
             float3 outRGB = src.rgb + dstRGB * (1.0f - src.a);

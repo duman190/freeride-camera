@@ -18,7 +18,11 @@ final class Terrain: Sendable {
     }
 
     init?(data: Data) {
-        guard data.count > 28, data.prefix(4) == Data("TER1".utf8) else { return nil }
+        guard data.count > 28 else { return nil }
+        let validMagic = data.withUnsafeBytes { (bytes: UnsafeRawBufferPointer) -> Bool in
+            bytes[0] == 0x54 && bytes[1] == 0x45 && bytes[2] == 0x52 && bytes[3] == 0x31  // "TER1"
+        }
+        guard validMagic else { return nil }
         func word(_ offset: Int) -> UInt32 { data.withUnsafeBytes { UInt32(littleEndian: $0.loadUnaligned(fromByteOffset: offset, as: UInt32.self)) } }
         cell = Double(Float(bitPattern: word(4)))
         origin = CGPoint(x: Double(Float(bitPattern: word(8))) + cell / 2, y: Double(Float(bitPattern: word(12))) + cell / 2)
@@ -28,18 +32,44 @@ final class Terrain: Sendable {
         let count = columns * rows
         guard cell > 0, columns > 2, rows > 2, count < 10_000_000,
               let body = try? (data.dropFirst(28) as NSData).decompressed(using: .zlib) as Data, body.count == count * 2 else { return nil }
-        var heights = [Int32](repeating: 0, count: count)
-        let columns = columns
-        body.withUnsafeBytes { bytes in
-            heights.withUnsafeMutableBufferPointer { heights in
-                for i in 0..<count {
-                    let code = Int32(bytes[i]) | Int32(bytes[count + i]) << 8
-                    let left = i % columns > 0 ? heights[i - 1] : base
-                    let below = i >= columns ? heights[i - columns] : base
-                    let corner = i % columns > 0 && i >= columns ? heights[i - columns - 1] : base
-                    heights[i] = (code & 1 == 0 ? code / 2 : -(code + 1) / 2) + left + below - corner
+        let cols = columns
+        let rowCount = rows
+        let heights = Array<Int32>(unsafeUninitializedCapacity: count) { dst, initializedCount in
+            let h = dst.baseAddress!
+            body.withUnsafeBytes { raw in
+                let lo = raw.bindMemory(to: UInt8.self).baseAddress!
+                let hi = lo + count
+
+                // Row 0: below == base, corner == base -> delta + left.
+                var left = base
+                for c in 0..<cols {
+                    let code = Int32(lo[c]) | (Int32(hi[c]) &<< 8)
+                    let delta = (code &>> 1) ^ -(code & 1)
+                    left &+= delta
+                    h[c] = left
+                }
+
+                // Rows 1..<rowCount: split col 0 from branchless inner loop (eliminates 2x modulo divisions per cell).
+                for r in 1..<rowCount {
+                    let rowStart = r * cols
+                    let prevStart = rowStart - cols
+                    let code0 = Int32(lo[rowStart]) | (Int32(hi[rowStart]) &<< 8)
+                    let delta0 = (code0 &>> 1) ^ -(code0 & 1)
+                    var leftVal = delta0 &+ h[prevStart]
+                    h[rowStart] = leftVal
+                    var cornerVal = h[prevStart]
+                    for c in 1..<cols {
+                        let idx = rowStart + c
+                        let code = Int32(lo[idx]) | (Int32(hi[idx]) &<< 8)
+                        let delta = (code &>> 1) ^ -(code & 1)
+                        let belowVal = h[prevStart + c]
+                        leftVal = delta &+ leftVal &+ belowVal &- cornerVal
+                        h[idx] = leftVal
+                        cornerVal = belowVal
+                    }
                 }
             }
+            initializedCount = count
         }
         decimetres = heights
     }

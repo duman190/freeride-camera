@@ -58,8 +58,17 @@ enum OverlayExporter {
         }
     }
 
-    /// Owns the reader, writer, renderer and Metal compositor for one export job on dedicated serial queues.
+    /// Owns the reader, writer, renderer and Metal compositor for one export job across concurrent decode, encode, and audio queues.
     private final class Pipeline: @unchecked Sendable {
+        private struct PendingFrame {
+            let source: CMSampleBuffer  // stays alive until the GPU has finished reading it
+            let target: CVPixelBuffer
+            let time: CMTime
+            let commands: MTLCommandBuffer?
+        }
+
+        private static let maxInFlight = 4
+
         private let reader: AVAssetReader
         private let videoOutput: AVAssetReaderTrackOutput
         private let audioOutput: AVAssetReaderTrackOutput?
@@ -73,7 +82,16 @@ enum OverlayExporter {
         private let renderer: HUDRenderer
         private let placement: HUDPlacement
         private let compositor = HUDCompositor()
-        private let cancelled = OSAllocatedUnfairLock(initialState: false)
+        private var pixelBufferPool: CVPixelBufferPool?
+
+        // Coordinates decode -> Metal -> encode circular buffer and cancellation without AVFoundation cross-thread races.
+        private let condition = NSCondition()
+        private var isCancelled = false
+        private var decodeDone = false
+        private var encodeDone = false
+        private var ring: [PendingFrame?] = Array(repeating: nil, count: Pipeline.maxInFlight)
+        private var ringHead = 0
+        private var ringCount = 0
 
         init(asset: AVAsset, videoTrack: AVAssetTrack, audioTrack: AVAssetTrack?,
              audioFormatHint: CMFormatDescription?, naturalSize: CGSize, preferredTransform: CGAffineTransform,
@@ -142,9 +160,13 @@ enum OverlayExporter {
             audioInput = audioIn
         }
 
-        /// Only raises a flag: the reader and writer may be in use on other threads, and calling them in the wrong
-        /// state crashes. Both loops look at it between frames.
-        func cancel() { cancelled.withLock { $0 = true } }
+        /// Only raises a flag and wakes waiting workers: never touches reader/writer while worker threads are active.
+        func cancel() {
+            condition.lock()
+            isCancelled = true
+            condition.broadcast()
+            condition.unlock()
+        }
 
         func run() async throws {
             try checkCancelled()
@@ -154,15 +176,24 @@ enum OverlayExporter {
                 throw reader.error ?? VideoRecorder.Failure.cannotWrite
             }
             writer.startSession(atSourceTime: trim?.start ?? .zero)
+            guard let pool = adaptor.pixelBufferPool else {
+                reader.cancelReading()
+                writer.cancelWriting()
+                throw writer.error ?? VideoRecorder.Failure.cannotWrite
+            }
+            pixelBufferPool = pool
             do {
-                // Side by side, because the writer waits for both to keep them interleaved.
-                async let video: Void = onOwnQueue("overlay.export.video") { try self.copyVideo() }
+                // Concurrent decode+HUD+Metal-submit, GPU-wait+HEVC-encode, and audio passthrough.
+                async let decode: Void = onOwnQueue("overlay.export.decode") { try self.decodeVideo() }
+                async let encode: Void = onOwnQueue("overlay.export.encode") { try self.encodeVideo() }
                 async let audio: Void = onOwnQueue("overlay.export.audio") { try self.copyAudio() }
-                _ = try await (video, audio)
+                _ = try await (decode, encode, audio)
+                drainRemainingFrames()
                 try checkCancelled()
                 guard reader.status != .failed else { throw reader.error ?? VideoRecorder.Failure.cannotWrite }
             } catch {
-                // Both loops have ended by now, so nothing else touches the reader or writer.
+                // All worker threads have exited; wait for any unconsumed GPU work before cancelling reader/writer.
+                drainRemainingFrames()
                 reader.cancelReading()
                 writer.cancelWriting()
                 throw error
@@ -176,40 +207,147 @@ enum OverlayExporter {
             try await withCheckedThrowingContinuation { continuation in
                 DispatchQueue(label: label, qos: .userInitiated).async {
                     let result = Result(catching: work)
-                    if case .failure = result { self.cancel() }  // the other loop would wait forever
+                    if case .failure = result { self.cancel() }  // wake sibling queues so none wait forever
                     continuation.resume(with: result)
                 }
             }
         }
 
         private func checkCancelled() throws {
-            if cancelled.withLock({ $0 }) { throw CancellationError() }
+            condition.lock()
+            let stopped = isCancelled
+            condition.unlock()
+            if stopped { throw CancellationError() }
+        }
+
+        private func drainRemainingFrames() {
+            condition.lock()
+            var leftover: [PendingFrame] = []
+            leftover.reserveCapacity(ringCount)
+            while ringCount > 0 {
+                if let frame = ring[ringHead] { leftover.append(frame) }
+                ring[ringHead] = nil
+                ringHead = (ringHead + 1) % Self.maxInFlight
+                ringCount -= 1
+            }
+            condition.unlock()
+            for frame in leftover {
+                frame.commands?.waitUntilCompleted()
+            }
         }
 
         private func waitUntilReady(_ input: AVAssetWriterInput) throws {
             while !input.isReadyForMoreMediaData {
                 try checkCancelled()
                 guard writer.status == .writing else { throw writer.error ?? VideoRecorder.Failure.cannotWrite }
-                usleep(1000)
+                usleep(200)
             }
             try checkCancelled()
         }
 
-        /// Keeps up to three frames in flight, so decoder, GPU and encoder work at the same time.
-        private func copyVideo() throws {
-            struct Frame {
-                let source: CMSampleBuffer  // stays alive until the GPU has read it
-                let target: CVPixelBuffer
-                let time: CMTime
-                let commands: MTLCommandBuffer?
+        /// Decodes frames, renders HUD only on data changes, and submits Metal work ahead of the encoder.
+        private func decodeVideo() throws {
+            defer {
+                condition.lock()
+                decodeDone = true
+                condition.broadcast()
+                condition.unlock()
             }
-            var frames: [Frame] = []
-            // The GPU may not outlive the buffers it works on.
-            defer { frames.forEach { $0.commands?.waitUntilCompleted() } }
+            guard let pool = pixelBufferPool else { throw VideoRecorder.Failure.cannotWrite }
 
-            var reported = 0.0
-            func writeOldest() throws {
-                let frame = frames[0]
+            var lastData: HUDData?
+            var lastHUD: HUDFrame?
+
+            while true {
+                // Wait for an open slot in the bounded in-flight ring.
+                condition.lock()
+                while ringCount >= Self.maxInFlight && !isCancelled && !encodeDone {
+                    condition.wait()
+                }
+                let stop = isCancelled || encodeDone
+                condition.unlock()
+                if stop {
+                    try checkCancelled()
+                    return
+                }
+
+                var pending: PendingFrame?
+                var eof = false
+                try autoreleasepool {
+                    guard let sample = videoOutput.copyNextSampleBuffer() else {
+                        eof = true
+                        return
+                    }
+                    guard let source = CMSampleBufferGetImageBuffer(sample) else { return }  // marker without a picture
+                    var target: CVPixelBuffer?
+                    CVPixelBufferPoolCreatePixelBuffer(nil, pool, &target)
+                    guard let target else { throw VideoRecorder.Failure.cannotWrite }
+                    let time = CMSampleBufferGetPresentationTimeStamp(sample)
+                    let data = timeline.data(at: time.seconds)
+                    let hud: HUDFrame?
+                    if let data {
+                        if data == lastData, let cached = lastHUD {
+                            hud = cached
+                        } else {
+                            let rendered = renderer.render(data)
+                            lastData = data
+                            lastHUD = rendered
+                            hud = rendered
+                        }
+                    } else {
+                        hud = nil
+                    }
+                    let commands = compositor.enqueue(hud, over: source, into: target, placement: placement)
+                    pending = PendingFrame(source: sample, target: target, time: time, commands: commands)
+                }
+                if eof { return }
+                guard let pending else { continue }
+
+                condition.lock()
+                if isCancelled || encodeDone {
+                    condition.unlock()
+                    pending.commands?.waitUntilCompleted()
+                    try checkCancelled()
+                    return
+                }
+                let tail = (ringHead + ringCount) % Self.maxInFlight
+                ring[tail] = pending
+                ringCount += 1
+                condition.signal()
+                condition.unlock()
+            }
+        }
+
+        /// Awaits Metal completion and appends encoded frames concurrently with decode/HUD work.
+        private func encodeVideo() throws {
+            defer {
+                condition.lock()
+                encodeDone = true
+                condition.broadcast()
+                condition.unlock()
+            }
+
+            var reported = -1.0
+            while true {
+                condition.lock()
+                while ringCount == 0 && !decodeDone && !isCancelled {
+                    condition.wait()
+                }
+                if isCancelled {
+                    condition.unlock()
+                    throw CancellationError()
+                }
+                if ringCount == 0 {
+                    condition.unlock()
+                    break
+                }
+                let frame = ring[ringHead]!
+                ring[ringHead] = nil
+                ringHead = (ringHead + 1) % Self.maxInFlight
+                ringCount -= 1
+                condition.signal()
+                condition.unlock()
+
                 frame.commands?.waitUntilCompleted()
                 if let commands = frame.commands, commands.status != .completed {
                     throw commands.error ?? VideoRecorder.Failure.cannotWrite
@@ -218,31 +356,11 @@ enum OverlayExporter {
                 guard adaptor.append(frame.target, withPresentationTime: frame.time) else {
                     throw writer.error ?? VideoRecorder.Failure.cannotWrite
                 }
-                frames.removeFirst()
-                if frame.time.seconds >= reported + 0.25 {
+                if reported < 0 || frame.time.seconds >= reported + 0.25 {
                     reported = frame.time.seconds
                     progress(reported)
                 }
             }
-
-            var more = true
-            while more {
-                try checkCancelled()
-                try autoreleasepool {
-                    guard let sample = videoOutput.copyNextSampleBuffer() else { return more = false }
-                    guard let source = CMSampleBufferGetImageBuffer(sample) else { return }  // a marker without a picture
-                    guard let pool = adaptor.pixelBufferPool else { throw VideoRecorder.Failure.cannotWrite }
-                    var target: CVPixelBuffer?
-                    CVPixelBufferPoolCreatePixelBuffer(nil, pool, &target)
-                    guard let target else { throw VideoRecorder.Failure.cannotWrite }
-                    let time = CMSampleBufferGetPresentationTimeStamp(sample)
-                    let hud = timeline.data(at: time.seconds).map { renderer.render($0) }
-                    frames.append(Frame(source: sample, target: target, time: time,
-                                        commands: compositor.enqueue(hud, over: source, into: target, placement: placement)))
-                    if frames.count >= 3 { try writeOldest() }
-                }
-            }
-            while !frames.isEmpty { try writeOldest() }
             videoInput.markAsFinished()
         }
 

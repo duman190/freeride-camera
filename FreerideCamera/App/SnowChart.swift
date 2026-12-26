@@ -21,13 +21,21 @@ struct SnowChart: View {
         GeometryReader { space in
             let plot = CGSize(width: space.size.width - Self.axisWidth, height: space.size.height - Self.labelHeight - Self.headroom)
             let slot = plot.width / CGFloat(max(4, min(points.count, Self.visible)))
+            // Precompute ridge height arrays ONCE per layout instead of O(N^2) inside ForEach.
+            let tops = second != nil ? points.map { plot.height * value($0) / scale.end } : []
+            let averages = second.map { fn in points.map { plot.height * fn($0) / scale.end } } ?? []
+            let maxTop = tops.max() ?? 0
+            let maxAvg = averages.max() ?? 0
             ZStack(alignment: .topLeading) {
                 grid(scale, plot)
                 Snowfall()
                     .frame(width: plot.width, height: plot.height + Self.headroom)
                 ScrollView(.horizontal) {
                     LazyHStack(spacing: 0) {
-                        ForEach(points) { column($0, scale: scale, plot: plot, slot: slot) }
+                        ForEach(points) {
+                            column($0, scale: scale, plot: plot, slot: slot,
+                                   tops: tops, averages: averages, maxTop: maxTop, maxAvg: maxAvg)
+                        }
                     }
                 }
                 .scrollIndicators(.hidden)
@@ -38,16 +46,16 @@ struct SnowChart: View {
         }
     }
 
-    private func column(_ point: ChartPoint, scale: Scale, plot: CGSize, slot: CGFloat) -> some View {
+    private func column(_ point: ChartPoint, scale: Scale, plot: CGSize, slot: CGFloat,
+                        tops: [Double], averages: [Double], maxTop: Double, maxAvg: Double) -> some View {
         let isDimmed = selected != nil && selected != point.id
         let height = point.id < revealed ? plot.height * value(point) / scale.end : 0
         return VStack(spacing: 0) {
             Spacer(minLength: 0)
             Group {
-                if let second {
+                if second != nil {
                     SnowRidge(index: point.id, first: max(0, points.count - Self.visible), slot: slot,
-                              tops: points.map { plot.height * value($0) / scale.end },
-                              averages: points.map { plot.height * second($0) / scale.end }, progress: progress)
+                              tops: tops, averages: averages, maxTop: maxTop, maxAvg: maxAvg, progress: progress)
                         .frame(width: slot, height: plot.height + Self.headroom)
                 } else {
                     SnowBar(seed: UInt64(point.id + 3))
@@ -143,10 +151,20 @@ private struct SnowBar: View {
                                      .init(color: rgb(70, 115, 185).opacity(0.38), location: 1)]),
                     startPoint: CGPoint(x: bar.minX, y: 0), endPoint: CGPoint(x: bar.maxX, y: 0)))
                 // Counted from the ground, so the sparkles stay put while the bar grows.
+                // Batched into 3 opacity buckets (3 draw calls instead of 60).
+                var dim = Path(), mid = Path(), bright = Path()
                 for _ in 0..<60 {
                     let side = random.next(0.6, 1.5), x = random.next(bar.minX, bar.maxX), y = size.height - random.next(0, 200)
-                    layer.fill(Path(ellipseIn: CGRect(x: x, y: y, width: side, height: side)), with: .color(.white.opacity(random.next(0.5, 1))))
+                    let opacity = random.next(0.5, 1)
+                    if y < bar.minY - side { continue }
+                    let rect = CGRect(x: x, y: y, width: side, height: side)
+                    if opacity < 0.67 { dim.addEllipse(in: rect) }
+                    else if opacity < 0.84 { mid.addEllipse(in: rect) }
+                    else { bright.addEllipse(in: rect) }
                 }
+                layer.fill(dim, with: .color(.white.opacity(0.58)))
+                layer.fill(mid, with: .color(.white.opacity(0.75)))
+                layer.fill(bright, with: .color(.white.opacity(0.93)))
                 layer.drawLayer { shadow in
                     shadow.addFilter(.blur(radius: 3))
                     shadow.fill(hat.offsetBy(dx: 1.5, dy: 5), with: .color(rgb(45, 85, 150).opacity(0.6)))
@@ -171,10 +189,16 @@ private struct SnowBar: View {
 
     /// A soft heap that hangs over the edge in rounded lobes. Its highest point touches the top of `rect`.
     private static func hat(in rect: CGRect, _ random: inout SeededRandom) -> Path {
-        let steps = 60, a = random.next(0, 6.28), b = random.next(0, 6.28), lean = random.next(-0.15, 0.15)
-        var above: [Double] = [], below: [Double] = []
+        let steps = 28, a = random.next(0, 6.28), b = random.next(0, 6.28), lean = random.next(-0.15, 0.15)
+        var above = [Double](), below = [Double]()
+        above.reserveCapacity(steps + 1)
+        below.reserveCapacity(steps + 1)
+        var xs = [Double]()
+        xs.reserveCapacity(steps + 1)
         for step in 0...steps {
-            let u: Double = -cos(Double.pi * Double(step) / Double(steps))
+            let cosV = cos(Double.pi * Double(step) / Double(steps))
+            let u = -cosV
+            xs.append(rect.midX - rect.width / 2 * cosV)
             let dome: Double = pow(max(0, 1 - pow(abs(u), 2.4)), 0.5)
             above.append(dome * (1 + 0.07 * sin(u * 4.6 + a) + lean * u))
             let full: Double = pow(max(0, 1 - pow(abs(u), 7)), 0.5)
@@ -182,12 +206,11 @@ private struct SnowBar: View {
             below.append(full * lobes)
         }
         let highest = above.max() ?? 1, middle = rect.minY + rect.height * 0.6
-        func x(_ step: Int) -> Double { rect.midX - rect.width / 2 * cos(Double.pi * Double(step) / Double(steps)) }
         var path = Path()
-        path.move(to: CGPoint(x: x(0), y: middle))
-        for step in 1...steps { path.addLine(to: CGPoint(x: x(step), y: middle - rect.height * 0.6 * above[step] / highest)) }
+        path.move(to: CGPoint(x: xs[0], y: middle))
+        for step in 1...steps { path.addLine(to: CGPoint(x: xs[step], y: middle - rect.height * 0.6 * above[step] / highest)) }
         for step in stride(from: steps - 1, through: 0, by: -1) {
-            path.addLine(to: CGPoint(x: x(step), y: middle + rect.height * 0.4 * below[step]))
+            path.addLine(to: CGPoint(x: xs[step], y: middle + rect.height * 0.4 * below[step]))
         }
         path.closeSubpath()
         return path
@@ -202,6 +225,7 @@ private struct SnowRidge: View, Animatable {
     let slot: CGFloat
     /// Heights in points, one per day.
     let tops: [Double], averages: [Double]
+    let maxTop: Double, maxAvg: Double
     var progress: Double
 
     var animatableData: Double {
@@ -227,53 +251,98 @@ private struct SnowRidge: View, Animatable {
     private func grown(_ heights: [Double], _ day: Int) -> Double {
         let count = Double(tops.count - first), start = Double(max(0, day - first)) / count * 0.5
         let part = min(1, max(0, (progress - start) / 0.5))
-        return heights[day] * (day < first ? 1 : 1 - pow(1 - part, 3))
-    }
-
-    /// The height at `x` from the left of this slice, rolling gently from day to day.
-    private func height(_ heights: [Double], at x: Double) -> Double {
-        let position = x / slot - 0.5 + Double(index)
-        let day = min(max(Int(position.rounded(.down)), 0), heights.count - 1), next = min(day + 1, heights.count - 1)
-        let t = min(1, max(0, position - Double(day)))
-        return grown(heights, day) + (grown(heights, next) - grown(heights, day)) * t * t * (3 - 2 * t)
+        let ease = 1 - part
+        return heights[day] * (day < first ? 1 : 1 - ease * ease * ease)
     }
 
     private func draw(_ context: GraphicsContext, ground: Double) {
-        drawRidge(context, tops, ground, [rgb(246, 249, 254), rgb(205, 221, 242)], seed: index + 3)
-        drawRidge(context, averages, ground, [rgb(168, 208, 250), rgb(116, 173, 238)], seed: index + 503)
+        drawRidge(context, tops, maxHeight: maxTop, ground, [rgb(246, 249, 254), rgb(205, 221, 242)], seed: index + 3)
+        drawRidge(context, averages, maxHeight: maxAvg, ground, [rgb(168, 208, 250), rgb(116, 173, 238)], seed: index + 503)
     }
 
-    private func drawRidge(_ context: GraphicsContext, _ heights: [Double], _ ground: Double, _ colors: [Color], seed: Int) {
+    private func drawRidge(_ context: GraphicsContext, _ heights: [Double], maxHeight: Double, _ ground: Double, _ colors: [Color], seed: Int) {
+        // Precompute the grown heights for the local neighborhood of this slice once per frame.
+        let lastIdx = heights.count - 1
+        let dPrev = max(0, index - 1)
+        let dNext = min(lastIdx, index + 1)
+        let dPrev2 = max(0, index - 2)
+        let dNext2 = min(lastIdx, index + 2)
+        let gPrev2 = grown(heights, dPrev2)
+        let gPrev = grown(heights, dPrev)
+        let gCurr = grown(heights, index)
+        let gNext = grown(heights, dNext)
+        let gNext2 = grown(heights, dNext2)
+        @inline(__always) func grownLocal(_ d: Int) -> Double {
+            if d == index { return gCurr }
+            if d == dPrev { return gPrev }
+            if d == dNext { return gNext }
+            if d == dPrev2 { return gPrev2 }
+            if d == dNext2 { return gNext2 }
+            return grown(heights, d)
+        }
+        @inline(__always) func heightAt(_ x: Double) -> Double {
+            let position = x / slot - 0.5 + Double(index)
+            let day = min(max(Int(position.rounded(.down)), 0), lastIdx)
+            let next = min(day + 1, lastIdx)
+            let t = min(1, max(0, position - Double(day)))
+            let h0 = grownLocal(day), h1 = grownLocal(next)
+            return h0 + (h1 - h0) * t * t * (3 - 2 * t)
+        }
+
         // From the first day to the last, not beyond.
         let left = index == 0 ? slot / 2 : -Self.margin
-        let right = index == heights.count - 1 ? slot / 2 : slot + Self.margin
-        let xs = Array(stride(from: left, to: right, by: 1.5)) + [right]
-        let top = xs.map { CGPoint(x: $0, y: ground - height(heights, at: $0)) }
+        let right = index == lastIdx ? slot / 2 : slot + Self.margin
+        let localPeak = max(gPrev, gCurr, gNext)
 
-        if heights.count > 1 {
+        if heights.count > 1, localPeak > 0.25 {
+            var xs: [Double] = []
+            xs.reserveCapacity(Int((right - left) / 2.5) + 2)
+            var cur = left
+            while cur < right {
+                xs.append(cur)
+                cur += 2.5
+            }
+            xs.append(right)
+            let top = xs.map { CGPoint(x: $0, y: ground - heightAt($0)) }
+
             var hill = Path()
-            hill.addLines([CGPoint(x: left, y: ground)] + top + [CGPoint(x: right, y: ground)])
+            hill.move(to: CGPoint(x: left, y: ground))
+            for pt in top { hill.addLine(to: pt) }
+            hill.addLine(to: CGPoint(x: right, y: ground))
             hill.closeSubpath()
-            context.fill(hill, with: .linearGradient(Gradient(colors: colors), startPoint: CGPoint(x: 0, y: ground - (heights.max() ?? 0)),
+            context.fill(hill, with: .linearGradient(Gradient(colors: colors), startPoint: CGPoint(x: 0, y: ground - maxHeight),
                                                      endPoint: CGPoint(x: 0, y: ground)))
 
             // Fresh snow along the surface, hanging down in lobes and thinning out at both ends.
+            let totalWidth = Double(heights.count) * slot
             let under = xs.enumerated().map { step, x in
                 let along = x + Double(index) * slot
-                let ends = min(1, (along - slot / 2) / 8, (Double(heights.count) * slot - slot / 2 - along) / 8)
+                let ends = min(1, (along - slot / 2) / 8, (totalWidth - slot / 2 - along) / 8)
                 let depth = 8 + 2.6 * sin(along * 0.33) + 1.6 * sin(along * 0.19 + 2)
                 return CGPoint(x: x, y: min(ground, top[step].y + depth * max(0, ends).squareRoot()))
             }
             var fresh = Path()
-            fresh.addLines(top + under.reversed())
+            fresh.move(to: top[0])
+            for pt in top.dropFirst() { fresh.addLine(to: pt) }
+            for pt in under.reversed() { fresh.addLine(to: pt) }
             fresh.closeSubpath()
             context.drawLayer { layer in
                 layer.clip(to: hill)
                 var random = SeededRandom(UInt64(seed))
+                var dim = Path(), mid = Path(), bright = Path()
+                let minTopY = ground - localPeak - 2
                 for _ in 0..<50 {
                     let side = random.next(0.6, 1.5), x = random.next(0, slot), y = ground - random.next(0, 200)
-                    layer.fill(Path(ellipseIn: CGRect(x: x, y: y, width: side, height: side)), with: .color(.white.opacity(random.next(0.5, 1))))
+                    let opacity = random.next(0.5, 1)
+                    if y < minTopY { continue }
+                    let rect = CGRect(x: x, y: y, width: side, height: side)
+                    if opacity < 0.67 { dim.addEllipse(in: rect) }
+                    else if opacity < 0.84 { mid.addEllipse(in: rect) }
+                    else { bright.addEllipse(in: rect) }
                 }
+                layer.fill(dim, with: .color(.white.opacity(0.58)))
+                layer.fill(mid, with: .color(.white.opacity(0.75)))
+                layer.fill(bright, with: .color(.white.opacity(0.93)))
                 layer.addFilter(.blur(radius: 3))
                 layer.fill(fresh.offsetBy(dx: 1, dy: 4), with: .color(rgb(45, 85, 150).opacity(0.55)))
             }
@@ -288,7 +357,7 @@ private struct SnowRidge: View, Animatable {
         }
 
         // A snowball on the day itself.
-        let center = CGPoint(x: slot / 2, y: ground - grown(heights, index)), ball = Self.ball(center, 6)
+        let center = CGPoint(x: slot / 2, y: ground - gCurr), ball = Self.ball(center, 6)
         context.drawLayer { layer in
             layer.addFilter(.shadow(color: rgb(45, 85, 150).opacity(0.7), radius: 2, y: 1))
             layer.fill(ball, with: .color(.white))
@@ -311,6 +380,7 @@ struct SnowTrail: View {
 
     var body: some View {
         Canvas { context, size in
+            guard size.width > 1 else { return }
             var random = SeededRandom(seed)
             let a = random.next(0, 6.28), b = random.next(0, 6.28), c = random.next(0, 6.28)
             let end = size.width - 3  // the snow hangs over by this much
@@ -318,17 +388,26 @@ struct SnowTrail: View {
             let body = Path(roundedRect: bar, cornerRadii: .init(bottomTrailing: 4, topTrailing: 4))
 
             // Rolling on top, hanging down in lobes, and rounded off at both ends.
-            var above: [CGPoint] = [], below: [CGPoint] = []
-            for x in Array(stride(from: 0, to: size.width, by: 1)) + [size.width] {
-                let left: Double = min(1.0, Double(x) / 5.0), right: Double = min(1.0, Double(size.width - x) / 8.0)
-                let ends: Double = (1 - pow(1 - left, 2)).squareRoot() * (1 - pow(1 - right, 2)).squareRoot()
+            let cap = Int(size.width / 2.5) + 2
+            var above = [CGPoint](), below = [CGPoint]()
+            above.reserveCapacity(cap)
+            below.reserveCapacity(cap)
+            var x = 0.0
+            while true {
+                let left: Double = min(1.0, x / 5.0), right: Double = min(1.0, (size.width - x) / 8.0)
+                let dl = 1 - left, dr = 1 - right
+                let ends: Double = (1 - dl * dl).squareRoot() * (1 - dr * dr).squareRoot()
                 let rise: Double = 5.5 + 1.1 * sin(x * 0.07 + a) + 0.7 * sin(x * 0.17 + b)
                 let hang: Double = 4.2 + 2.1 * sin(x * 0.31 + c) + 1.2 * sin(x * 0.17 + a)
                 above.append(CGPoint(x: x, y: 7.5 - rise * ends))
                 below.append(CGPoint(x: x, y: 7.5 + hang * ends))
+                if x >= size.width { break }
+                x = min(size.width, x + 2.5)
             }
             var snow = Path()
-            snow.addLines(above + below.reversed())
+            snow.move(to: above[0])
+            for pt in above.dropFirst() { snow.addLine(to: pt) }
+            for pt in below.reversed() { snow.addLine(to: pt) }
             snow.closeSubpath()
 
             context.fill(body, with: .linearGradient(
@@ -336,10 +415,19 @@ struct SnowTrail: View {
                 startPoint: CGPoint(x: 0, y: bar.minY), endPoint: CGPoint(x: 0, y: bar.maxY)))
             context.drawLayer { layer in
                 layer.clip(to: body)
+                var dim = Path(), mid = Path(), bright = Path()
                 for _ in 0..<50 {
                     let side = random.next(0.6, 1.5), x = random.next(0, 340), y = random.next(bar.minY, bar.maxY)
-                    layer.fill(Path(ellipseIn: CGRect(x: x, y: y, width: side, height: side)), with: .color(.white.opacity(random.next(0.5, 1))))
+                    let opacity = random.next(0.5, 1)
+                    if x > bar.maxX { continue }
+                    let rect = CGRect(x: x, y: y, width: side, height: side)
+                    if opacity < 0.67 { dim.addEllipse(in: rect) }
+                    else if opacity < 0.84 { mid.addEllipse(in: rect) }
+                    else { bright.addEllipse(in: rect) }
                 }
+                layer.fill(dim, with: .color(.white.opacity(0.58)))
+                layer.fill(mid, with: .color(.white.opacity(0.75)))
+                layer.fill(bright, with: .color(.white.opacity(0.93)))
                 layer.addFilter(.blur(radius: 2.5))
                 layer.fill(snow.offsetBy(dx: 1, dy: 3), with: .color(rgb(45, 85, 150).opacity(0.55)))
             }
@@ -372,14 +460,26 @@ struct Snowfall: View {
     var body: some View {
         TimelineView(.animation(minimumInterval: 1.0 / 30, paused: reduceMotion)) { timeline in
             Canvas { context, size in
+                guard size.height > 1 else { return }
                 let time = reduceMotion ? 0 : timeline.date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: 100_000)
+                // Batch 46 flakes into 4 opacity paths (4 draw calls per tick instead of 46).
+                var p0 = Path(), p1 = Path(), p2 = Path(), p3 = Path()
                 for flake in Self.flakes {
                     let fall = (flake.start * size.height + time * flake.speed).truncatingRemainder(dividingBy: size.height)
                     let x = flake.x * size.width + flake.sway * sin(time * 0.8 + flake.phase)
                     let edge = min(1, fall / 12, (size.height - fall) / 12)  // no popping in or out
-                    context.fill(Path(ellipseIn: CGRect(x: x, y: fall, width: flake.size, height: flake.size)),
-                                 with: .color(.white.opacity(flake.opacity * max(0, edge))))
+                    let alpha = flake.opacity * max(0, edge)
+                    if alpha < 0.04 { continue }
+                    let rect = CGRect(x: x, y: fall, width: flake.size, height: flake.size)
+                    if alpha < 0.24 { p0.addEllipse(in: rect) }
+                    else if alpha < 0.42 { p1.addEllipse(in: rect) }
+                    else if alpha < 0.58 { p2.addEllipse(in: rect) }
+                    else { p3.addEllipse(in: rect) }
                 }
+                context.fill(p0, with: .color(.white.opacity(0.16)))
+                context.fill(p1, with: .color(.white.opacity(0.33)))
+                context.fill(p2, with: .color(.white.opacity(0.50)))
+                context.fill(p3, with: .color(.white.opacity(0.66)))
             }
         }
         .allowsHitTesting(false)

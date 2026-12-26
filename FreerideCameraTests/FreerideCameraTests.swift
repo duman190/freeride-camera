@@ -542,6 +542,28 @@ final class HistoryTests: XCTestCase {
         await empty.load()
         XCTAssertTrue(empty.descents.isEmpty)
     }
+
+    func testByTrailMatchesPerTrailInit() {
+        let day1 = Date(timeIntervalSince1970: 1_700_000_000)
+        let day2 = day1.addingTimeInterval(86_400)
+        let descents = [
+            Descent(resort: "Kirkwood", start: day1, end: day1.addingTimeInterval(120), topAltitude: 2900, pieces: [
+                .init(trail: "The Wall", movingSeconds: 40, metres: 600, maxSpeed: 22, vertical: 220, steepest: 38),
+                .init(trail: nil, movingSeconds: 15, metres: 120, maxSpeed: 10, vertical: 30, steepest: 20),
+                .init(trail: "Zachary", movingSeconds: 50, metres: 900, maxSpeed: 19, vertical: 180, steepest: 24),
+            ]),
+            Descent(resort: "Kirkwood", start: day2, end: day2.addingTimeInterval(100), topAltitude: 2950, pieces: [
+                .init(trail: "The Wall", movingSeconds: 35, metres: 580, maxSpeed: 25, vertical: 240, steepest: 40),
+                .init(trail: "Hell's Delight", movingSeconds: 45, metres: 700, maxSpeed: 21, vertical: 260, steepest: 35),
+            ]),
+        ]
+        let singlePass = RideStats.byTrail(in: descents)
+        let reference = Set(descents.flatMap { $0.pieces.compactMap(\.trail) })
+            .map { (name: $0, stats: RideStats(descents, trail: $0)) }
+            .sorted { ($0.stats.runs, $0.stats.verticalFeet) > ($1.stats.runs, $1.stats.verticalFeet) }
+        XCTAssertEqual(singlePass.map(\.name), reference.map(\.name))
+        XCTAssertEqual(singlePass.map(\.stats), reference.map(\.stats))
+    }
 }
 
 final class TrimTests: XCTestCase {
