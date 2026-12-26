@@ -49,10 +49,21 @@ struct Clip: Identifiable, Hashable, Sendable {
         get { hasMarker(".overlay-pending") }
         nonmutating set { setMarker(".overlay-pending", newValue) }
     }
-    /// The user asked for a version with the overlay. Survives leaving the app.
-    var wantsOverlay: Bool {
-        get { hasMarker(".overlay-wanted") }
-        nonmutating set { setMarker(".overlay-wanted", newValue) }
+    /// The version the user asked for. Survives leaving the app.
+    var wantedExport: ExportStyle? {
+        get {
+            guard let data = try? Data(contentsOf: folder.appending(path: ".overlay-wanted")) else { return nil }
+            return (try? JSONDecoder().decode(ExportStyle.self, from: data)) ?? ExportStyle()  // empty in older versions
+        }
+        nonmutating set {
+            let file = folder.appending(path: ".overlay-wanted")
+            if let newValue { try? JSONEncoder().encode(newValue).write(to: file) } else { try? FileManager.default.removeItem(at: file) }
+        }
+    }
+    /// A video that was already in Photos. It isn't the app's to delete.
+    var isImported: Bool {
+        get { hasMarker(".imported") }
+        nonmutating set { setMarker(".imported", newValue) }
     }
     private func hasMarker(_ name: String) -> Bool { FileManager.default.fileExists(atPath: folder.appending(path: name).path) }
     private func setMarker(_ name: String, _ on: Bool) {
@@ -109,15 +120,37 @@ struct Clip: Identifiable, Hashable, Sendable {
         return cache
     }()
 
+    private static func folderName(_ date: Date) -> String { "Ride " + dateFormatterLock.withLock { dateFormatter.string(from: date) } }
+
     static func create(at date: Date = .now) throws -> Clip {
-        let stamp = dateFormatterLock.withLock { dateFormatter.string(from: date) }
-        var folder = URL.documentsDirectory.appending(path: "Ride \(stamp)")
+        var folder = URL.documentsDirectory.appending(path: folderName(date))
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         // Videos are large, so keep them out of iCloud backups.
         var values = URLResourceValues()
         values.isExcludedFromBackup = true
         try? folder.setResourceValues(values)
         return Clip(folder: folder)
+    }
+
+    /// Adds videos that are in Photos already, without copying them. Returns how many are new here.
+    static func add(photos: [(id: String, date: Date)]) throws -> Int {
+        clearPhotoLinkCache()
+        var known = Set(all().compactMap(\.photoID)), added = 0
+        for photo in photos where known.insert(photo.id).inserted {
+            var date = photo.date  // two videos can be from the same second
+            while FileManager.default.fileExists(atPath: URL.documentsDirectory.appending(path: folderName(date)).path) { date += 1 }
+            let clip = try create(at: date)
+            do {
+                clip.isImported = true
+                try JSONEncoder().encode(PhotoLink(id: photo.id, size: 0)).write(to: clip.photoLinkFile, options: .atomic)
+            } catch {
+                try? FileManager.default.removeItem(at: clip.folder)
+                throw error
+            }
+            added += 1
+        }
+        clearPhotoLinkCache()
+        return added
     }
 
     /// Newest first.
@@ -162,9 +195,9 @@ struct Clip: Identifiable, Hashable, Sendable {
         return files.reduce(photoBytes) { $0 + Int64((try? $1.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0) }
     }
 
-    /// Removes rides together with their videos in Photos. Nothing is removed if the user says no to iOS.
+    /// Removes rides together with their videos in Photos, except videos that were added from there. Nothing is removed if the user says no to iOS.
     static func delete(_ clips: [Clip]) async throws {
-        let ids = clips.compactMap(\.photoID)
+        let ids = clips.filter { !$0.isImported }.compactMap(\.photoID)
         if !ids.isEmpty, PhotoLibrary.canRead { try await PhotoLibrary.delete(ids) }
         for clip in clips { try? clip.delete() }
     }
@@ -173,6 +206,7 @@ struct Clip: Identifiable, Hashable, Sendable {
         Self.thumbnailCache.removeObject(forKey: id as NSString)
         let key = folder.path
         _ = Self.photoLinkCache.withLock { $0.removeValue(forKey: key) }
+        DepthMaker.forget(self)
         try FileManager.default.removeItem(at: folder)
     }
 
@@ -230,6 +264,16 @@ struct Clip: Identifiable, Hashable, Sendable {
             try? jpeg.write(to: thumbnailFile, options: .atomic)
         }
     }
+}
+
+/// What an exported version shows.
+struct ExportStyle: Codable, Equatable, Sendable {
+    var overlay = true
+    var is3D = false
+    /// Next to the untouched video, to show before and after.
+    var besideOriginal = false
+    /// Added to the name of the video in Photos.
+    var name: String { (overlay ? " overlay" : "") + (is3D ? " 3D" : "") + (besideOriginal ? " before and after" : "") }
 }
 
 /// What the HUD showed, and when.

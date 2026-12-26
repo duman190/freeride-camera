@@ -39,6 +39,11 @@ enum PhotoLibrary {
         PHAsset.fetchAssets(withLocalIdentifiers: [id], options: nil).firstObject
     }
 
+    /// When these were filmed. Leaves out what the app isn't allowed to see.
+    static func dates(_ ids: [String]) -> [(id: String, date: Date)] {
+        ids.compactMap { id in asset(id).map { (id, $0.creationDate ?? .now) } }
+    }
+
     /// Which of these are still in Photos, not counting Recently Deleted.
     static func existing(_ ids: [String]) -> Set<String> {
         var found: Set<String> = []

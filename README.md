@@ -11,7 +11,9 @@ An iPhone camera that draws your ride onto the video: speed, altitude, slope ang
 
 - **Lenses:** a button for every optical zoom your iPhone has (0.5x, 1x, 2x, 5x on a 15 Pro Max), pinch for anything between, front or rear camera.
 - **Video:** HD or 4K at 30 or 60 fps, portrait or landscape. 4K is recorded by Apple's own recorder, as in the Camera app, with **HDR** on (10-bit, better highlights, files about 20% larger) or off (8-bit). Music keeps playing. The volume buttons and Camera Control also start and stop recording.
-- **Overlay when you want it:** every ride is saved once, as a clean video in Photos. The app keeps only the ride data, a few KB. Tap the thumbnail and open a ride to watch it with the overlay on or off, or tap **Export with overlay** to add a second video with the overlay to Photos. Trim it in Photos with **Save Video** and the overlay follows; **Save Video as New Clip** makes a separate video that the app doesn't know. Delete a ride in the app or in Photos and it is gone from both; Photos keeps it in Recently Deleted for a while. To delete several, hold one in **Rides** and swipe over the others. Without access to Photos, rides stay in the app. Rides from older versions stay there too: open one and use **Export** to move it to Photos.
+- **Overlay when you want it:** every ride is saved once, as a clean video in Photos. The app keeps only the ride data, a few KB. Tap the thumbnail and open a ride to watch it with the overlay on or off, or use **Export** to add a second video with the overlay to Photos. Trim it in Photos with **Save Video** and the overlay follows; **Save Video as New Clip** makes a separate video that the app doesn't know. Delete a ride in the app or in Photos and it is gone from both; Photos keeps it in Recently Deleted for a while. To delete several, hold one in **Rides** and swipe over the others. Without access to Photos, rides stay in the app. Rides from older versions stay there too.
+- **3D:** open a ride and turn on **3D**. The app works out how near everything is, on the phone and without a network (about 12 seconds for 10 seconds of video on an iPhone 15 Pro Max, up to 3 minutes of video), lets near things move against far ones, looks further down the slope and deepens the light and shade. **Export** saves what is on screen, with the overlay, in 3D or both. That takes about 13 more seconds for 10 seconds of 4K 60; a hot phone needs longer, and the app shows how much time is left. **Before and after** puts the untouched video beside it, or above it for wide videos. The camera rests while **Rides** or **History** is open.
+- **Other videos:** tap **+** in **Rides** to add videos from Photos, for example from the Camera app, a GoPro or a 360 camera. They stay where they are; removing one from Rides doesn't delete it.
 - **Slope angle:** how steep the slope under you is, straight down the fall line. It comes from height maps of the resort (a 10 m grid) and is corrected by how fast you are actually dropping. Cliffs and bumps smaller than about 20 m are smoothed out, and the map doesn't know today's snow. Don't use it to judge avalanche danger.
 - **History:** tap the thumbnail, then **History**. Average and top speed, vertical, steepest slope, distance and more, per trail, resort, day and run, with charts. Runs are tracked while the app is open at a resort, recording or not. Lifts and waiting don't count. Reinstalling every 7 days keeps the history; deleting the app erases it. To keep a copy, use the Files app: On My iPhone → FreerideCam → History.
 
@@ -52,10 +54,13 @@ Test results are in [docs/test-results](docs/test-results/README.md).
 | `Camera/` | Capture, lenses, rotation, file writing |
 | `Ride/` | GPS, compass, slope angle, resort detection, weather, ride history |
 | `HUD/` | Drawing the overlay, shared by preview, recording and playback |
-| `Clips/` | Rides in Photos, playback and exporting the overlay |
+| `Clips/` | Rides in Photos, playback and exporting |
+| `Depth/` | The depth model and the 3D view |
 
 The simulator has no camera, so it films a still picture. See `SimulatedCamera.swift` for its launch options.
 
 ## Data
+
+Depth: [Video Depth Anything Small](https://github.com/DepthAnything/Video-Depth-Anything) (Apache 2.0), converted to Core ML.
 
 Map data © [OpenStreetMap](https://www.openstreetmap.org/copyright) contributors, ODbL. Heights: U.S. Geological Survey 3D Elevation Program, and for Canada [Terrain Tiles](https://registry.opendata.aws/terrain-tiles/) with data from Natural Resources Canada (Open Government Licence – Canada). Weather by [Open-Meteo](https://open-meteo.com) (CC BY 4.0, free for non-commercial use); it receives the resort's coordinates, or yours rounded to about 1 km when you are not at a known resort.

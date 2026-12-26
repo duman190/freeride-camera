@@ -32,6 +32,7 @@ struct CameraScreen: View {
         } message: {
             Text(model.message ?? "")
         }
+        .onChange(of: showsClips) { model.isCameraCovered = showsClips }
         .sheet(isPresented: $showsClips, onDismiss: { Task { await model.refreshThumbnail() } }) {
             TabView {
                 Tab("Rides", systemImage: "video") { ClipsView(model: model) { showsClips = false } }
@@ -171,7 +172,7 @@ private struct StatusOverlays: View {
                     .accessibilityLabel("Recording time")
             }
             if !model.exporting.isEmpty, !model.isRecording {
-                Label("Adding overlay…", systemImage: "wand.and.stars")
+                Label("Exporting…", systemImage: "wand.and.stars")
                     .font(.system(size: 13, weight: .semibold, design: .rounded))
                     .foregroundStyle(.white)
                     .padding(.horizontal, 10)

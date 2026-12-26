@@ -1,5 +1,6 @@
 @preconcurrency import AVFoundation
 import AVKit
+import PhotosUI
 import SwiftUI
 
 struct ClipsView: View {
@@ -13,6 +14,7 @@ struct ClipsView: View {
     /// Bytes on the phone per clip.
     @State private var sizes: [Clip.ID: Int64] = [:]
     @State private var pendingDelete: [Clip] = []
+    @State private var picked: [PhotosPickerItem] = []
 
     // For finding the video under the finger, and scrolling when it nears an edge.
     @State private var gridFrame = CGRect.zero
@@ -40,7 +42,7 @@ struct ClipsView: View {
             }
             .overlay {
                 if loaded, clips.isEmpty {
-                    ContentUnavailableView("No rides yet", systemImage: "video", description: Text("Your recordings appear here."))
+                    ContentUnavailableView("No rides yet", systemImage: "video", description: Text("Your recordings appear here. Tap + to add other videos."))
                 }
             }
             .navigationTitle(title)
@@ -51,6 +53,11 @@ struct ClipsView: View {
                 ClipPlayer(clip: clip, model: model) { Task { await load() } }
             }
             .task { await load() }
+            .onChange(of: picked) { _, items in
+                guard !items.isEmpty else { return }
+                picked = []
+                Task { await add(items) }
+            }
             .task(id: isSelecting) {
                 if isSelecting { await loadMissingSizes() }
             }
@@ -106,6 +113,9 @@ struct ClipsView: View {
             if !clips.isEmpty {
                 ToolbarItem(placement: .cancellationAction) { Button("Select") { isSelecting = true } }
             }
+            ToolbarItem(placement: .primaryAction) {
+                PhotosPicker(selection: $picked, matching: .videos, photoLibrary: .shared()) { Label("Add videos", systemImage: "plus") }
+            }
             ToolbarItem(placement: .confirmationAction) { Button("Done") { done() } }
         }
     }
@@ -141,6 +151,26 @@ struct ClipsView: View {
         let validIDs = Set(clipIDs)
         sizes = sizes.filter { validIDs.contains($0.key) }
         if isSelecting { await loadMissingSizes() }
+    }
+
+    /// The videos stay in Photos; Rides only remembers them.
+    private func add(_ items: [PhotosPickerItem]) async {
+        let ids = items.compactMap(\.itemIdentifier)
+        _ = await PHPhotoLibrary.requestAuthorization(for: .readWrite)
+        guard PhotoLibrary.canRead else { return model.message = PhotoLibrary.Failure.accessDenied.localizedDescription }
+        do {
+            let hidden = try await Task.detached(priority: .userInitiated) {
+                let photos = PhotoLibrary.dates(ids)
+                _ = try Clip.add(photos: photos)
+                return items.count - photos.count
+            }.value
+            if hidden > 0 {
+                model.message = "FreerideCam isn't allowed to open \(hidden == 1 ? "one of these videos" : "\(hidden) of these videos"). Choose Full Access in Settings → Apps → FreerideCam → Photos."
+            }
+        } catch {
+            model.message = error.localizedDescription
+        }
+        await load()
     }
 
     /// Scans clip sizes lazily only when Select mode is active, avoiding directory scans on normal gallery opens.
@@ -232,6 +262,25 @@ private struct ClipThumbnail: View {
     }
 }
 
+/// How far a long job is, and how much longer it takes.
+private struct ProgressBox: View {
+    let title: String
+    let progress: Double
+    let timeLeft: TimeLeft
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            ProgressView(value: progress) { Text("\(title) \(Int(progress * 100))%").font(.subheadline) }
+            TimelineView(.periodic(from: .now, by: 1)) { Text(timeLeft.text(at: $0.date)).font(.caption) }
+        }
+        .monospacedDigit()
+        .frame(maxWidth: 220)
+        .padding(12)
+        .background(.ultraThinMaterial, in: .rect(cornerRadius: 12))
+        .padding(.top, 12)
+    }
+}
+
 /// Plays the clean video with the HUD drawn live on top, so the overlay switches instantly.
 private struct ClipPlayer: View {
     let clip: Clip
@@ -244,8 +293,13 @@ private struct ClipPlayer: View {
     @State private var videoSize: CGSize?
     @State private var observer: Any?
     @State private var showsOverlay = true
-    /// Its video is in the app instead of Photos: from an older version, or without access to Photos.
-    @State private var isLocal = false
+    @State private var is3D = false
+    @State private var depthFile: DepthFile?
+    /// While the depth is worked out, from 0 to 1.
+    @State private var depthProgress: Double?
+    @State private var depthTimeLeft = TimeLeft()
+    @State private var video: RideVideo?
+    @State private var played: AVAsset?
     @State private var message: String?
     @State private var pendingDelete: [Clip] = []
     @Environment(\.dismiss) private var dismiss
@@ -262,6 +316,15 @@ private struct ClipPlayer: View {
             }
         }
         .background(.black)
+        .overlay(alignment: .top) {
+            if let depthProgress {
+                ProgressBox(title: "Making it 3D…", progress: depthProgress, timeLeft: depthTimeLeft)
+            } else if model.exporting.first == clip {
+                ProgressBox(title: "Exporting…", progress: model.exportProgress, timeLeft: model.exportTimeLeft)
+            }
+        }
+        .task(id: is3D) { await makeDepth() }
+        .task(id: is3D && depthFile != nil) { await showDepth() }
         .navigationTitle(clip.title)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar(.hidden, for: .tabBar)  // its place is needed for the buttons
@@ -270,6 +333,10 @@ private struct ClipPlayer: View {
                 Toggle("Overlay", isOn: $showsOverlay)
                     .toggleStyle(.button)
                     .disabled(timeline == nil)
+                Spacer()
+                Toggle("3D", isOn: $is3D)
+                    .toggleStyle(.button)
+                    .disabled(played == nil)
                 Spacer()
                 exportButton
                 Spacer()
@@ -289,30 +356,33 @@ private struct ClipPlayer: View {
         }
         .deleteConfirmation($pendingDelete, onDelete: deleted)
         .onChange(of: isExporting) { _, isExporting in
-            if !isExporting, model.message == nil { message = "The video with the overlay is in Photos." }
+            if !isExporting, model.message == nil { message = "The exported video is in Photos." }
         }
     }
 
+    private var isWide: Bool { videoSize.map { $0.width > $0.height } ?? false }
+
     private var isExporting: Bool { model.exporting.contains(clip) }
+    /// What is on screen is what gets exported.
+    private var style: ExportStyle { ExportStyle(overlay: showsOverlay && timeline != nil, is3D: is3D) }
+    private var hasNothingToExport: Bool { (!style.overlay && !style.is3D) || depthProgress != nil }
 
     @ViewBuilder private var exportButton: some View {
         if isExporting {
             let isFirst = model.exporting.first == clip
-            Text(isFirst ? "Adding overlay \(Int(model.exportProgress * 100))%" : "Waiting…").monospacedDigit().fixedSize()
-        } else if isLocal {
-            Menu("Export") {
-                Button("With overlay", systemImage: "speedometer") { model.exportOverlay(clip) }
-                    .disabled(timeline == nil)
-                Button("Move this video to Photos", systemImage: "photo") {
-                    Task {
-                        await model.moveToPhotos(clip)
-                        isLocal = clip.hasLocalVideo
-                        if !isLocal { message = "The video without the overlay is in Photos now, and no longer stored twice." }
-                    }
-                }
-            }
+            Text(isFirst ? "Exporting \(Int(model.exportProgress * 100))%" : "Waiting…").monospacedDigit().fixedSize()
         } else {
-            Button("Export with overlay") { model.exportOverlay(clip) }.disabled(timeline == nil)
+            Menu("Export") {
+                Button("Export as shown", systemImage: "square.and.arrow.up") { model.export(clip, style) }
+                    .disabled(hasNothingToExport)
+                Button(isWide ? "Before and after, over and under" : "Before and after, side by side",
+                       systemImage: isWide ? "rectangle.split.1x2" : "rectangle.split.2x1") {
+                    var both = style
+                    both.besideOriginal = true
+                    model.export(clip, both)
+                }
+                .disabled(hasNothingToExport)
+            }
         }
     }
 
@@ -323,10 +393,10 @@ private struct ClipPlayer: View {
 
     private func load() async {
         guard videoSize == nil else { return }
-        isLocal = clip.hasLocalVideo
         let video: RideVideo
         do { video = try await clip.video() } catch { return message = error.localizedDescription }
         let asset = await video.playable()
+        self.video = video
         let start = video.trim?.start.seconds ?? 0
         let timelineURL = clip.timelineFile
 
@@ -363,14 +433,45 @@ private struct ClipPlayer: View {
             }
         }
         player.replaceCurrentItem(with: AVPlayerItem(asset: asset))
+        played = asset
         player.play()
+    }
+
+    /// Works out the depth, once for each video.
+    private func makeDepth() async {
+        guard let video, played != nil, is3D, depthFile == nil else { return depthProgress = nil }
+        depthProgress = 0
+        depthTimeLeft = TimeLeft()
+        player.pause()
+        do {
+            depthFile = try await DepthMaker.depth(for: clip, video: video) { progress in
+                Task { @MainActor in 
+                    guard depthProgress != nil else { return }
+                    depthProgress = progress
+                    depthTimeLeft.update(progress)
+                }
+            }
+            depthProgress = nil
+            player.play()
+        } catch {
+            guard !Task.isCancelled else { return }  // turned off, or the screen was closed
+            depthProgress = nil
+            is3D = false
+            message = UIApplication.shared.applicationState == .active ? error.localizedDescription : "Keep FreerideCam open while it makes the 3D view."
+        }
+    }
+
+    private func showDepth() async {
+        guard is3D, let depthFile, let played else { player.currentItem?.videoComposition = nil; return }
+        let view = try? await Depth3DView.composition(for: played, depth: depthFile, shortSide: 1080)
+        if !Task.isCancelled { player.currentItem?.videoComposition = view }
     }
 }
 
 private extension Binding where Value == [Clip] {
     /// Videos in Photos need no question here, because iOS asks by itself.
     func ask(for clips: [Clip], onDelete: @escaping () -> Void) {
-        if PhotoLibrary.canRead, clips.allSatisfy({ $0.photoID != nil }) {
+        if PhotoLibrary.canRead, clips.allSatisfy({ $0.photoID != nil && !$0.isImported }) {
             deleteClips(clips, then: onDelete)
         } else {
             wrappedValue = clips
@@ -396,8 +497,10 @@ private extension View {
                 deleteClips(items, then: onDelete)
             }
         } message: { items in
-            let local = items.filter(\.hasLocalVideo).count
-            Text(local == items.count ? "The clean video and the ride data are removed for good. Videos with the overlay stay in Photos."
+            let local = items.filter(\.hasLocalVideo).count, added = items.filter(\.isImported).count
+            Text(added == items.count ? "Only removed from Rides. The original \(added == 1 ? "video stays" : "videos stay") in Photos."
+                 : added > 0 ? "\(added) of these you added from Photos, and they stay there. The others are deleted."
+                 : local == items.count ? "The clean video and the ride data are removed for good. Videos with the overlay stay in Photos."
                  : "\(local) of these are stored in the app and are removed for good. The others move to Recently Deleted in Photos.")
         }
     }

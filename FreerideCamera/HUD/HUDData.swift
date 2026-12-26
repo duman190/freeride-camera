@@ -54,6 +54,12 @@ struct HUDTile {
     let image: CGImage
     let overlay: CIImage
     let frame: CGRect
+
+    /// For a larger canvas that begins `x` and `y` before this one and is `extra` higher.
+    func moved(by place: CGPoint, extra: CGFloat) -> HUDTile {
+        HUDTile(image: image, overlay: overlay.transformed(by: CGAffineTransform(translationX: place.x, y: extra - place.y)),
+                frame: frame.offsetBy(dx: place.x, dy: place.y))
+    }
 }
 
 /// The HUD at one moment, for a canvas of `size` pixels.

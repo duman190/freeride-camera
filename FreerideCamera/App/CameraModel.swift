@@ -13,9 +13,10 @@ final class CameraModel {
     private(set) var isRecording = false
     private(set) var isSaving = false
     private(set) var recordingStart: Date?
-    /// Rides waiting for a version with the overlay; the first is being made.
+    /// Rides waiting for a version with the overlay or in 3D; the first is being made.
     private(set) var exporting: [Clip] = []
     private(set) var exportProgress = 0.0
+    private(set) var exportTimeLeft = TimeLeft()
     private(set) var thumbnail: UIImage?
     var message: String?
 
@@ -65,17 +66,28 @@ final class CameraModel {
         heavyImpact.prepare()
         mediumImpact.prepare()
         lightImpact.prepare()
-        source.start()
+        isActive = true
+        if !isCameraCovered { source.start() }
         tracker.start()
         Task {
             await moveToPhotos(quietly: true)
-            let wanted = await Task.detached(priority: .utility) { Clip.all().filter(\.wantsOverlay) }.value
+            let wanted = await Task.detached(priority: .utility) { Clip.all().filter { $0.wantedExport != nil } }.value
             exporting += wanted.reversed().filter { !exporting.contains($0) }
             makeOverlays()
         }
     }
 
+    private var isActive = false
+    /// Filming behind Rides and History would only heat the phone and slow down exports. The tracker goes on: it keeps the day's history.
+    var isCameraCovered = false {
+        didSet {
+            guard isActive, !isRecording, isCameraCovered != oldValue else { return }
+            if isCameraCovered { source.stop() } else { source.start() }
+        }
+    }
+
     func disappear() {
+        isActive = false
         stopRecording()
         overlayTask?.cancel()  // it needs the screen on; it starts again next time
         source.stop()
@@ -249,12 +261,6 @@ final class CameraModel {
 
     // MARK: Photos
 
-    /// Moves a ride of an older version to Photos, so it can be used there.
-    func moveToPhotos(_ clip: Clip) async {
-        clip.isPending = true
-        await moveToPhotos()
-    }
-
     /// Hands every new video over to Photos, one after another. What fails stays in the app and is tried again next time.
     private func moveToPhotos(quietly: Bool = false) async {
         let previous = moveTask
@@ -271,10 +277,10 @@ final class CameraModel {
         await task.value
     }
 
-    /// Makes a version with the overlay and adds it to Photos, next to the original.
-    func exportOverlay(_ clip: Clip) {
+    /// Makes a version with the overlay, in 3D or both, and adds it to Photos, next to the original.
+    func export(_ clip: Clip, _ style: ExportStyle) {
         guard !exporting.contains(clip) else { return }
-        clip.wantsOverlay = true
+        clip.wantedExport = style
         exporting.append(clip)
         makeOverlays()
     }
@@ -287,7 +293,7 @@ final class CameraModel {
             await previous?.value
             await moveTask?.value
             while !Task.isCancelled, let clip = exporting.first, await makeOverlay(clip) {
-                clip.wantsOverlay = false
+                clip.wantedExport = nil
                 exporting.removeAll { $0 == clip }
             }
             if !Task.isCancelled { overlayTask = nil }
@@ -297,11 +303,13 @@ final class CameraModel {
     /// False if it was interrupted and has to be made later.
     private func makeOverlay(_ clip: Clip) async -> Bool {
         exportProgress = 0
+        exportTimeLeft = TimeLeft()
         guard FileManager.default.fileExists(atPath: clip.folder.path) else { return true }  // deleted meanwhile
+        let style = clip.wantedExport ?? ExportStyle()
         do {
             if !FileManager.default.fileExists(atPath: clip.overlayVideo.path) {
                 let lastPercent = OSAllocatedUnfairLock(initialState: -1)
-                try await OverlayExporter.export(clip) { progress in
+                try await OverlayExporter.export(clip, style: style) { progress in
                     let percent = Int((progress * 100).rounded(.down))
                     let shouldPublish = lastPercent.withLock { last -> Bool in
                         guard percent != last else { return false }
@@ -309,7 +317,10 @@ final class CameraModel {
                         return true
                     }
                     if shouldPublish {
-                        Task { @MainActor [weak self] in self?.exportProgress = progress }
+                        Task { @MainActor [weak self] in
+                            self?.exportProgress = progress
+                            self?.exportTimeLeft.update(progress)
+                        }
                     }
                 }
             }
@@ -317,12 +328,12 @@ final class CameraModel {
             // Stopped by a new recording or by leaving the app. Anything else won't fix itself.
             guard !Task.isCancelled, UIApplication.shared.applicationState == .active else { return false }
             if FileManager.default.fileExists(atPath: clip.folder.path) {
-                message = "Couldn't add the overlay to \(clip.title). \(error.localizedDescription)"
+                message = "Couldn't export \(clip.title). \(error.localizedDescription)"
             }
             return true
         }
         do {
-            try await PhotoLibrary.move(clip.overlayVideo, name: clip.title + " overlay", besides: clip.photoID)
+            try await PhotoLibrary.move(clip.overlayVideo, name: clip.title + style.name, besides: clip.photoID)
             try? FileManager.default.removeItem(at: clip.overlayVideo)
         } catch {
             message = "Couldn't add the video to Photos. It is in the Files app, under On My iPhone → FreerideCam. \(error.localizedDescription)"

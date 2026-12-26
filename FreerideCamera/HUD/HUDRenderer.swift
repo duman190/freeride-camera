@@ -170,6 +170,16 @@ final class HUDRenderer {
         return HUDFrame(size: size, data: data, tiles: [speed, resort, slope, map].compactMap { $0 })
     }
 
+    /// A short word at the top, in the middle.
+    func label(_ word: String) -> HUDTile {
+        let box = CGSize(width: 200, height: 34), text = Self.text(word, 24, .bold), wide = text.size()
+        let (area, pixels) = tileGeometry(box, .topLeft)
+        let image = glowing(size: area.size, scale: scale) { _ in
+            text.draw(at: CGPoint(x: (area.width - wide.width) / 2, y: (area.height - wide.height) / 2))
+        }
+        return makeTile(image: image, pixels: CGRect(origin: CGPoint(x: ((size.width - pixels.width) / 2).rounded(), y: pixels.minY), size: pixels.size))
+    }
+
     private func tileGeometry(_ box: CGSize, _ position: UIRectCorner) -> (area: CGRect, pixels: CGRect) {
         let origin = CGPoint(
             x: position == .topLeft || position == .bottomLeft ? insets.left : canvas.width - insets.right - box.width,
