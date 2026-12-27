@@ -9,12 +9,23 @@ struct CameraScreen: View {
             let previewHeight = min(screen.size.height, screen.size.width * 16 / 9)
             ZStack(alignment: .top) {
                 Color.black
-                PreviewView(model: model, rotation: model.camera.screenRotation, isDual: model.isDual, isFront: model.camera.isFront)
+                PreviewView(
+                    model: model,
+                    rotation: model.camera.screenRotation,
+                    isDual: model.isDual,
+                    isFront: model.camera.isFront,
+                    showsHorizonGuide: model.camera.isSteep && !model.isRecording && !model.isDual && !model.camera.isFront,
+                    previewLongSideFOV: model.camera.previewLongSideFOV,
+                    steepStabilization: model.steepStabilization
+                )
                     .frame(width: screen.size.width, height: previewHeight)
                     .overlay(alignment: .bottom) { StatusOverlays(model: model).padding(.bottom, 14) }
                     .overlay { ProblemOverlay(model: model) }
                 VStack(spacing: 6) {
                     Spacer()
+                    if !model.isDual, !model.camera.isFront, model.camera.isSteep, !model.isRecording {
+                        SteepStabilizationBar(model: model)
+                    }
                     ZoomRow(model: model)
                     ShutterRow(model: model, showsClips: $showsClips)
                 }
@@ -58,9 +69,26 @@ private struct ZoomRow: View {
         let multiplier = model.camera.displayMultiplier
         let turn = iconTurn(for: model.camera.screenRotation)
         let active = ZoomOption.active(in: options, at: zoom)
+        let showsSteep = !model.isDual && !model.camera.isFront && !options.isEmpty
+        let isSteep = model.camera.isSteep
+        let lockedInSteep = model.isRecording && isSteep
         HStack(spacing: 8) {
+            if showsSteep {
+                Button { model.selectSteep() } label: {
+                    Text("S")
+                        .font(.system(size: isSteep ? 15 : 13, weight: .bold, design: .rounded))
+                        .foregroundStyle(isSteep ? .yellow : .white)
+                        .rotationEffect(turn)
+                        .frame(width: 42, height: 42)
+                        .background(.white.opacity(isSteep ? 0.22 : 0.12), in: .circle)
+                }
+                .disabled(model.isRecording || model.isSaving)
+                .opacity(model.isRecording && !isSteep ? 0.3 : 1)
+                .accessibilityLabel("Steep mode")
+                .accessibilityAddTraits(isSteep ? .isSelected : [])
+            }
             ForEach(options, id: \.self) { option in
-                let isActive = option == active
+                let isActive = !isSteep && option == active
                 Button { model.select(option) } label: {
                     Text(isActive ? ZoomOption.text(zoom * multiplier) + "x" : ZoomOption.text(option.display))
                         .font(.system(size: isActive ? 15 : 13, weight: .semibold, design: .rounded).monospacedDigit())
@@ -69,11 +97,41 @@ private struct ZoomRow: View {
                         .frame(width: 42, height: 42)
                         .background(.white.opacity(isActive ? 0.22 : 0.12), in: .circle)
                 }
+                .disabled(lockedInSteep)
                 .accessibilityLabel("\(ZoomOption.text(option.display))x zoom")
                 .accessibilityAddTraits(isActive ? .isSelected : [])
             }
         }
         .animation(.snappy, value: turn)
+        .opacity(lockedInSteep ? 0.3 : 1)
+    }
+}
+
+/// Compact stabilization switcher shown only when `S` mode is active and not recording.
+private struct SteepStabilizationBar: View {
+    let model: CameraModel
+
+    var body: some View {
+        HStack(spacing: 4) {
+            ForEach(SteepStabilization.allCases, id: \.self) { option in
+                let selected = model.steepStabilization == option
+                Button { model.selectSteepStabilization(option) } label: {
+                    Text(option.label)
+                        .font(.system(size: 12, weight: .semibold, design: .rounded))
+                        .fixedSize()
+                        .foregroundStyle(selected ? .black : .white)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(selected ? Color.yellow : Color.white.opacity(0.14), in: .capsule)
+                }
+                .disabled(model.isRecording || model.isSaving)
+                .accessibilityLabel("\(option == .standard ? "Standard" : "Cinematic") stabilization")
+                .accessibilityAddTraits(selected ? .isSelected : [])
+            }
+        }
+        .padding(.horizontal, 6)
+        .padding(.vertical, 4)
+        .background(.black.opacity(0.55), in: .capsule)
     }
 }
 

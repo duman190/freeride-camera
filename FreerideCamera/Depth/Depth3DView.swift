@@ -6,12 +6,37 @@ import os
 /// Draws a video deeper than it was filmed, from how near everything in it is.
 /// Used for playing and exporting alike.
 enum Depth3DView {
+    /// Optional downward camera pitch in 3D view (`Off` by default for all clips so aimed-down wide shots keep their skyline and full width).
+    enum Tilt: String, CaseIterable, Codable, Equatable, Sendable {
+        case off
+        case low
+        case high
+
+        var label: String {
+            switch self {
+            case .off: "Off"
+            case .low: "Low"
+            case .high: "High"
+            }
+        }
+
+        /// Virtual downward tilt angle in radians.
+        var radians: Float {
+            switch self {
+            case .off: 0
+            case .low: 0.06
+            case .high: 0.12
+            }
+        }
+    }
+
     /// The camera's own movement. It shows places the video didn't, so more of it breaks up trees.
     private static let sway: Float = 1.3
     /// Light and shade that bring out the relief.
     private static let shade: Float = 1.4
-    /// Turns the camera down, in radians, so more of the slope falls away below.
-    private static let down: Float = 0.12
+    /// Default 3D tilt across all clips (`Off`, 0 rad). `High` (0.12 rad) reproduces the original pitched-down look.
+    static let defaultTilt: Tilt = .off
+    static let defaultDown: Float = defaultTilt.radians
     /// How much near things streak.
     private static let blur: Float = 0.035
     /// Crisper snow up close. Too much breaks up trees.
@@ -19,7 +44,7 @@ enum Depth3DView {
 
     /// Builds rendering geometry & instruction shared by live `AVPlayer` playback and direct `OverlayExporter` GPU pipelines.
     static func instruction(for track: AVAssetTrack, depth: DepthFile?, start: Double = 0, shortSide: CGFloat? = nil,
-                            besideOriginal: Bool = false) async throws -> (instruction: Instruction, renderSize: CGSize) {
+                            besideOriginal: Bool = false, down: Float = Depth3DView.defaultDown) async throws -> (instruction: Instruction, renderSize: CGSize) {
         let (size, turn) = try await track.load(.naturalSize, .preferredTransform)
         let placement = HUDPlacement(transform: turn, size: size)
         let shown = placement.uprightSize
@@ -30,18 +55,18 @@ enum Depth3DView {
         // Small pictures get smoother edges; 4K has points enough.
         let samples = besideOriginal ? 2 : shortSide == nil && min(shown.width, shown.height) <= 1080 ? 4 : 1
         let inst = Instruction(track: track.trackID, depth: depth, start: start, placement: placement, storedSize: size,
-                               samples: samples, size: one, place: place, isNativeScale: scale >= 0.999)
+                               samples: samples, size: one, place: place, isNativeScale: scale >= 0.999, down: down)
         return (inst, renderSize)
     }
 
     /// `start` is where the part that `depth` belongs to begins in `asset`. `shortSide` limits the size.
     /// `besideOriginal` puts the untouched video next to it: on the left of an upright one, above a wide one. Only that works without `depth`.
     static func composition(for asset: AVAsset, depth: DepthFile?, start: Double = 0, shortSide: CGFloat? = nil,
-                            besideOriginal: Bool = false) async throws -> AVVideoComposition {
+                            besideOriginal: Bool = false, down: Float = Depth3DView.defaultDown) async throws -> AVVideoComposition {
         guard let track = try await asset.loadTracks(withMediaType: .video).first else { throw DepthMaker.Failure.noVideo }
         let (formats, fps) = try await track.load(.formatDescriptions, .nominalFrameRate)
         let (inst, renderSize) = try await instruction(for: track, depth: depth, start: start, shortSide: shortSide,
-                                                       besideOriginal: besideOriginal)
+                                                       besideOriginal: besideOriginal, down: down)
 
         let result = AVMutableVideoComposition()
         result.renderSize = renderSize
@@ -77,11 +102,12 @@ enum Depth3DView {
         /// Of one video, and where it goes. The original fills the rest.
         let size: CGSize, place: CGPoint
         let isNativeScale: Bool
+        let down: Float
 
         init(track: CMPersistentTrackID, depth: DepthFile?, start: Double, placement: HUDPlacement, storedSize: CGSize, samples: Int,
-             size: CGSize, place: CGPoint, isNativeScale: Bool = false) {
-            (self.track, self.depth, self.start, self.samples, self.size, self.place, self.isNativeScale) = (
-                track, depth, start, samples, size, place, isNativeScale)
+             size: CGSize, place: CGPoint, isNativeScale: Bool = false, down: Float = Depth3DView.defaultDown) {
+            (self.track, self.depth, self.start, self.samples, self.size, self.place, self.isNativeScale, self.down) = (
+                track, depth, start, samples, size, place, isNativeScale, down)
             requiredSourceTrackIDs = [NSNumber(value: track)]
             toStored = CGAffineTransform(scaleX: placement.uprightSize.width, y: placement.uprightSize.height)
                 .concatenating(placement.transform.inverted())
@@ -343,7 +369,7 @@ enum Depth3DView {
             let outW = Float(instruction.size.width), outH = Float(instruction.size.height)
             let maxSide = max(outW, outH)
             let normSize = SIMD2<Float>(outW / maxSide, outH / maxSide)
-            let down = Depth3DView.down
+            let down = instruction.down
             let focal: Float = 0.42
             let closer = normSize.y * 0.5 / tan(atan(normSize.y * 0.5 / focal) - down)
             let toX = SIMD2<Float>(Float(place.a), Float(place.b))

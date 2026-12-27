@@ -99,7 +99,12 @@ final class SimulatedCamera: CameraSource, @unchecked Sendable {
 
     func stop(then done: (@Sendable () -> Void)?) { mediaQueue.async { self.timer?.cancel(); self.timer = nil; done?() } }
 
-    func flip() { change { $0.isFront.toggle() } }
+    func flip() {
+        change {
+            $0.isSteep = false
+            $0.isFront.toggle()
+        }
+    }
     func setQuality(_ quality: VideoQuality) { change { $0.quality = quality } }
     func setZoom(_ factor: CGFloat, animated: Bool) {
         mediaQueue.async {
@@ -109,6 +114,13 @@ final class SimulatedCamera: CameraSource, @unchecked Sendable {
     }
     func focus(at point: CGPoint) {}
     func setOrientationLocked(_ locked: Bool) {}
+    func setSteep(_ enabled: Bool, stabilization: SteepStabilization) {
+        change { state in
+            state.steepStabilization = stabilization
+            state.isSteep = enabled && !state.isFront
+            if state.isSteep { state.zoom = 1 }
+        }
+    }
 
     private func change(_ body: @escaping (inout CameraState) -> Void) {
         mediaQueue.async {

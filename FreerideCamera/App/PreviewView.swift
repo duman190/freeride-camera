@@ -7,6 +7,10 @@ struct PreviewView: UIViewRepresentable {
     /// Which cameras to show. The other one of a pair is in a small window.
     let isDual: Bool
     let isFront: Bool
+    /// Pre-recording projected-horizon aiming guide (`F5–F7`).
+    let showsHorizonGuide: Bool
+    let previewLongSideFOV: Double
+    let steepStabilization: SteepStabilization
 
     func makeUIView(context: Context) -> PreviewUIView {
         let view = PreviewUIView(model: model)
@@ -20,6 +24,15 @@ struct PreviewView: UIViewRepresentable {
         view.rotation = rotation
         view.showCameras(main: model.source.previewLayer(front: isFront), other: isDual ? model.source.previewLayer(front: !isFront) : nil)
         view.otherCamera.accessibilityLabel = isFront ? "Show back camera" : "Show front camera"
+        view.updateHorizonGuide(
+            active: showsHorizonGuide,
+            previewLongSideFOV: previewLongSideFOV,
+            recordingCropFactor: steepStabilization.recordingCropFactor
+        )
+    }
+
+    static func dismantleUIView(_ view: PreviewUIView, coordinator: ()) {
+        view.detachHorizonGuide()
     }
 }
 
@@ -27,18 +40,24 @@ final class PreviewUIView: UIView {
     var rotation = 0 { didSet { if rotation != oldValue { setNeedsLayout() } } }
     private let model: CameraModel
     private let picture = UIView()
+    private let horizonGuideLayer = HorizonGuideLayer()
     private let hudLayer = HUDLayer()
     /// The other camera. A tap swaps the two.
     let otherCamera = UIButton()
     private var mainLayer: CALayer?
     private var otherLayer: CALayer?
     private var pinchStart: CGFloat = 1
+    private var guideActive = false
+    private var guideFOV = 106.2
+    private var guideCrop = SteepStabilization.standard.recordingCropFactor
+    private let alignImpact = UIImpactFeedbackGenerator(style: .light)
 
     init(model: CameraModel) {
         self.model = model
         super.init(frame: .zero)
         clipsToBounds = true
         addSubview(picture)
+        picture.layer.addSublayer(horizonGuideLayer)
         picture.layer.addSublayer(hudLayer)
         picture.addGestureRecognizer(UIPinchGestureRecognizer(target: self, action: #selector(pinch)))
         picture.addGestureRecognizer(UITapGestureRecognizer(target: self, action: #selector(tap)))
@@ -62,6 +81,41 @@ final class PreviewUIView: UIView {
         hudLayer.show(frame)
     }
 
+    func updateHorizonGuide(active: Bool, previewLongSideFOV: Double, recordingCropFactor: Double) {
+        let activeChanged = active != guideActive
+        guideActive = active
+        guideFOV = previewLongSideFOV
+        guideCrop = recordingCropFactor
+        if activeChanged {
+            if active {
+                alignImpact.prepare()
+                model.tracker.setGravityHandler { [weak self] gravity in
+                    DispatchQueue.main.async {
+                        guard let self else { return }
+                        if self.horizonGuideLayer.update(gravity: gravity) {
+                            self.alignImpact.impactOccurred()
+                            self.alignImpact.prepare()
+                        }
+                    }
+                }
+            } else {
+                model.tracker.setGravityHandler(nil)
+            }
+        }
+        horizonGuideLayer.configure(
+            active: active,
+            in: bounds,
+            rotation: rotation,
+            previewLongSideFOV: previewLongSideFOV,
+            recordingCropFactor: recordingCropFactor
+        )
+    }
+
+    func detachHorizonGuide() {
+        guideActive = false
+        model.tracker.setGravityHandler(nil)
+    }
+
     func showCameras(main: CALayer, other: CALayer?) {
         guard main !== mainLayer || other !== otherLayer else { return }
         CATransaction.begin()
@@ -83,6 +137,13 @@ final class PreviewUIView: UIView {
         CATransaction.commit()
         // The HUD canvas is upright for the viewer, so turn it with the phone.
         hudLayer.arrange(in: bounds, rotation: rotation)
+        horizonGuideLayer.configure(
+            active: guideActive,
+            in: bounds,
+            rotation: rotation,
+            previewLongSideFOV: guideFOV,
+            recordingCropFactor: guideCrop
+        )
     }
 
     private func arrange() {

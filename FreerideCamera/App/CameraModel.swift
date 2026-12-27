@@ -23,6 +23,8 @@ final class CameraModel {
     let tracker: RideTracker
     /// Films with both cameras at once, each to its own video.
     private(set) var isDual = false
+    /// Preferred stabilization for Steep (`S`) mode; persisted across launches, defaulting to `.standard`.
+    private(set) var steepStabilization: SteepStabilization
     @ObservationIgnored private(set) var source: CameraSource
     /// The cameras are being handed from one source to the next.
     @ObservationIgnored private var isChangingSource = false
@@ -44,11 +46,16 @@ final class CameraModel {
     }
 
     private nonisolated static let qualityKey = "quality"
+    private nonisolated static let steepStabilizationKey = "steepStabilization"
 
-    init() {
-        source = Self.makeSource(dual: false, front: false)
+    init(source: CameraSource? = nil) {
+        let savedStab = UserDefaults.standard.string(forKey: Self.steepStabilizationKey)
+            .flatMap(SteepStabilization.init(rawValue:)) ?? .standard
+        steepStabilization = savedStab
+        self.source = source ?? Self.makeSource(dual: false, front: false)
         tracker = RideTracker(hud: hud)
         recorder = RecorderBox()
+        camera.steepStabilization = savedStab
         connectSource()
     }
 
@@ -134,12 +141,41 @@ final class CameraModel {
     // MARK: Controls
 
     func select(_ option: ZoomOption) {
+        guard !(isRecording && camera.isSteep) else { return }
         lightImpact.impactOccurred()
+        if camera.isSteep {
+            camera.isSteep = false
+            source.setSteep(false, stabilization: steepStabilization)
+        }
         zoom = option.factor
         source.setZoom(option.factor, animated: true)
     }
 
+    func selectSteep() {
+        guard !isRecording, !isSaving, !isDual, !camera.isFront else { return }
+        lightImpact.impactOccurred()
+        camera.isSteep = true
+        camera.steepStabilization = steepStabilization
+        zoom = 1
+        source.setSteep(true, stabilization: steepStabilization)
+    }
+
+    func selectSteepStabilization(_ stabilization: SteepStabilization) {
+        guard !isRecording, !isSaving, !isDual, !camera.isFront, camera.isSteep else { return }
+        guard steepStabilization != stabilization else { return }
+        lightImpact.impactOccurred()
+        steepStabilization = stabilization
+        camera.steepStabilization = stabilization
+        UserDefaults.standard.set(stabilization.rawValue, forKey: Self.steepStabilizationKey)
+        source.setSteep(true, stabilization: stabilization)
+    }
+
     func pinchZoom(_ factor: CGFloat) {
+        guard !(isRecording && camera.isSteep) else { return }
+        if camera.isSteep {
+            camera.isSteep = false
+            source.setSteep(false, stabilization: steepStabilization)
+        }
         let clamped = max(1, min(factor, max(camera.maxZoom, 1)))
         zoom = clamped
         source.setZoom(clamped, animated: false)
@@ -149,6 +185,7 @@ final class CameraModel {
     func flip() {
         guard !isRecording || isDual else { return }
         lightImpact.impactOccurred()
+        if camera.isSteep { camera.isSteep = false }
         source.flip()
     }
 
@@ -163,6 +200,10 @@ final class CameraModel {
         guard Self.canFilmWithBoth, !isRecording, !isSaving, !isChangingSource else { return }
         lightImpact.impactOccurred()
         let old = source
+        if camera.isSteep {
+            camera.isSteep = false
+            old.setSteep(false, stabilization: steepStabilization)
+        }
         old.onState = nil
         old.onZoom = nil
         old.onInterruption = nil

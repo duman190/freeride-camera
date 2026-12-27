@@ -33,6 +33,27 @@ extension VideoQuality {
     }
 }
 
+/// Stabilization option used while filming in Steep (`S`) mode (`0.5x`, lens distortion correction ON).
+enum SteepStabilization: String, CaseIterable, Codable, Equatable, Sendable {
+    case standard
+    case cinematic
+
+    var label: String {
+        switch self {
+        case .standard: "Std"
+        case .cinematic: "Cin"
+        }
+    }
+
+    /// Linear EIS crop factor of the recorded video relative to the live preview (`F6`).
+    var recordingCropFactor: Double {
+        switch self {
+        case .standard: 1.05
+        case .cinematic: 1.10
+        }
+    }
+}
+
 /// What the UI needs to know about the active camera.
 struct CameraState: Equatable {
     enum Problem: Equatable { case cameraDenied, unavailable(String) }
@@ -45,6 +66,10 @@ struct CameraState: Equatable {
     var supportedQualities: [VideoQuality] = []
     /// Clockwise degrees that turn an upright video frame into the portrait screen: 0, 90, 180 or 270.
     var screenRotation = 0
+    var isSteep = false
+    var steepStabilization: SteepStabilization = .standard
+    /// Active format's long-side field of view in degrees, used by the pre-recording S-mode aiming guide.
+    var previewLongSideFOV: Double = 106.2
     var problem: Problem?
 }
 
@@ -92,9 +117,12 @@ protocol CameraSource: AnyObject, Sendable {
     func focus(at point: CGPoint)
     /// While locked, turning the phone no longer turns the video.
     func setOrientationLocked(_ locked: Bool)
+    /// Enables or disables Steep (`S`) capture mode (`0.5x` + chosen stabilization).
+    func setSteep(_ enabled: Bool, stabilization: SteepStabilization)
 }
 
 extension CameraSource {
     var isDual: Bool { false }
     func stop() { stop(then: nil) }
+    func setSteep(_ enabled: Bool, stabilization: SteepStabilization) {}
 }

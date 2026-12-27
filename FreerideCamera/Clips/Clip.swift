@@ -273,8 +273,25 @@ struct ExportStyle: Codable, Equatable, Sendable {
     var is3D = false
     /// Next to the untouched video, to show before and after.
     var besideOriginal = false
+    /// Downward camera pitch in the 3D view (`Off` by default for all clips).
+    var tilt: Depth3DView.Tilt = .off
     /// Added to the name of the video in Photos.
-    var name: String { (overlay ? " overlay" : "") + (is3D ? " 3D" : "") + (besideOriginal ? " before and after" : "") }
+    var name: String {
+        let tiltTag = is3D && tilt != .off ? " tilt-\(tilt.rawValue)" : ""
+        return (overlay ? " overlay" : "") + (is3D ? " 3D" : "") + tiltTag + (besideOriginal ? " before and after" : "")
+    }
+
+    init(overlay: Bool = true, is3D: Bool = false, besideOriginal: Bool = false, tilt: Depth3DView.Tilt = .off) {
+        (self.overlay, self.is3D, self.besideOriginal, self.tilt) = (overlay, is3D, besideOriginal, tilt)
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        overlay = try c.decodeIfPresent(Bool.self, forKey: .overlay) ?? true
+        is3D = try c.decodeIfPresent(Bool.self, forKey: .is3D) ?? false
+        besideOriginal = try c.decodeIfPresent(Bool.self, forKey: .besideOriginal) ?? false
+        tilt = try c.decodeIfPresent(Depth3DView.Tilt.self, forKey: .tilt) ?? .off
+    }
 }
 
 /// What the HUD showed, and when.

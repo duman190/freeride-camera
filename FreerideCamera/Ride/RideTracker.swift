@@ -29,6 +29,12 @@ final class RideTracker: NSObject {
         var facingFront = false
         var smoothedHeading: Double?
         var lastDegrees: Int?
+        /// Active only while aiming in `S` mode before recording; nil costs zero extra work (`F7`).
+        var gravityHandler: (@Sendable (HorizonGuide.Gravity) -> Void)?
+    }
+
+    func setGravityHandler(_ handler: (@Sendable (HorizonGuide.Gravity) -> Void)?) {
+        motionState.withLock { $0.gravityHandler = handler }
     }
 
     @ObservationIgnored let history = RideHistory()
@@ -193,17 +199,23 @@ final class RideTracker: NSObject {
         guard available.contains(frame) else { return }
         motion.deviceMotionUpdateInterval = 1 / 15
         motion.showsDeviceMovementDisplay = true
-        // Deliver motion on a background queue; only wake the main thread when heading actually changes.
+        // Deliver motion on a background queue; only wake the main thread when heading actually changes or the S guide is active.
         motion.startDeviceMotionUpdates(using: frame, to: motionQueue) { [weak self] sample, _ in
-            guard let self, let rotation = sample?.attitude.rotationMatrix else { return }
-            let changed: (degrees: Int, front: Bool)? = self.motionState.withLock { state in
-                guard let target = Heading.camera(m31: rotation.m31, m32: rotation.m32, facingFront: state.facingFront) else { return nil }
+            guard let self, let sample else { return }
+            let rotation = sample.attitude.rotationMatrix
+            let (changed, gravityHandler): ((degrees: Int, front: Bool)?, (@Sendable (HorizonGuide.Gravity) -> Void)?) = self.motionState.withLock { state in
+                let handler = state.gravityHandler
+                guard let target = Heading.camera(m31: rotation.m31, m32: rotation.m32, facingFront: state.facingFront) else { return (nil, handler) }
                 let heading = Heading.smooth(state.smoothedHeading, toward: target)
                 state.smoothedHeading = heading
                 let degrees = Int(heading.rounded()) % 360
-                guard degrees != state.lastDegrees else { return nil }
+                guard degrees != state.lastDegrees else { return (nil, handler) }
                 state.lastDegrees = degrees
-                return (degrees, state.facingFront)
+                return ((degrees, state.facingFront), handler)
+            }
+            if let gravityHandler {
+                let g = sample.gravity
+                gravityHandler(HorizonGuide.Gravity(x: g.x, y: g.y, z: g.z))
             }
             if let changed {
                 DispatchQueue.main.async { [weak self] in

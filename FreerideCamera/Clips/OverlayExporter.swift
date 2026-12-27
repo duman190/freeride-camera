@@ -33,7 +33,8 @@ enum OverlayExporter {
             // Two 4K videos next to each other would be too large for most screens and apps: together they are about 4K.
             let (inst, renderSize) = try await Depth3DView.instruction(for: videoTrack, depth: depth, start: start,
                                                                        shortSide: style.besideOriginal ? 1440 : nil,
-                                                                       besideOriginal: style.besideOriginal)
+                                                                       besideOriginal: style.besideOriginal,
+                                                                       down: style.tilt.radians)
             bitRate *= max(1, renderSize.width * renderSize.height / (naturalSize.width * naturalSize.height))
             (naturalSize, preferredTransform) = (renderSize, .identity)  // it comes out upright
             depthInstruction = inst

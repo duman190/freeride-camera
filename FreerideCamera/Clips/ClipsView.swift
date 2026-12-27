@@ -1,5 +1,6 @@
 @preconcurrency import AVFoundation
 import AVKit
+import Combine
 import PhotosUI
 import SwiftUI
 
@@ -294,6 +295,9 @@ private struct ClipPlayer: View {
     @State private var observer: Any?
     @State private var showsOverlay = true
     @State private var is3D = false
+    /// Remembers the rider's chosen 3D tilt (`Off` by default across all clips).
+    @AppStorage("depth3DTilt") private var storedTilt = Depth3DView.defaultTilt.rawValue
+    @State private var isPlaying = false
     @State private var depthFile: DepthFile?
     /// While the depth is worked out, from 0 to 1.
     @State private var depthProgress: Double?
@@ -323,8 +327,42 @@ private struct ClipPlayer: View {
                 ProgressBox(title: "Exporting…", progress: model.exportProgress, timeLeft: model.exportTimeLeft)
             }
         }
+        .overlay(alignment: .bottom) {
+            if is3D, depthFile != nil, !isExporting, !isPlaying {
+                HStack(spacing: 6) {
+                    Text("Tilt")
+                        .font(.system(size: 12, weight: .semibold, design: .rounded))
+                        .foregroundStyle(.white.opacity(0.85))
+                        .fixedSize()
+                    ForEach(Depth3DView.Tilt.allCases, id: \.self) { option in
+                        let selected = depthTilt == option
+                        Button { storedTilt = option.rawValue } label: {
+                            Text(option.label)
+                                .font(.system(size: 12, weight: .bold, design: .rounded))
+                                .fixedSize()
+                                .foregroundStyle(selected ? .black : .white)
+                                .padding(.horizontal, 11)
+                                .padding(.vertical, 5)
+                                .background(selected ? Color.yellow : Color.white.opacity(0.18), in: .capsule)
+                        }
+                        .accessibilityLabel("3D tilt \(option.label)")
+                        .accessibilityAddTraits(selected ? .isSelected : [])
+                    }
+                }
+                .fixedSize()
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+                .background(.black.opacity(0.65), in: .capsule)
+                .padding(.bottom, 64)
+                .transition(.opacity)
+            }
+        }
+        .animation(.easeInOut(duration: 0.2), value: isPlaying)
+        .onReceive(player.publisher(for: \.timeControlStatus)) { status in
+            isPlaying = status == .playing
+        }
         .task(id: is3D) { await makeDepth() }
-        .task(id: is3D && depthFile != nil && !isExporting) { await showDepth() }
+        .task(id: "\(is3D)-\(depthFile != nil)-\(isExporting)-\(storedTilt)") { await showDepth() }
         .navigationTitle(clip.title)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar(.hidden, for: .tabBar)  // its place is needed for the buttons
@@ -367,9 +405,12 @@ private struct ClipPlayer: View {
 
     private var isWide: Bool { videoSize.map { $0.width > $0.height } ?? false }
 
+    private var depthTilt: Depth3DView.Tilt { Depth3DView.Tilt(rawValue: storedTilt) ?? .off }
     private var isExporting: Bool { model.exporting.contains(clip) }
     /// What is on screen is what gets exported.
-    private var style: ExportStyle { ExportStyle(overlay: showsOverlay && timeline != nil, is3D: is3D) }
+    private var style: ExportStyle {
+        ExportStyle(overlay: showsOverlay && timeline != nil, is3D: is3D, tilt: depthTilt)
+    }
     private var hasNothingToExport: Bool { (!style.overlay && !style.is3D) || depthProgress != nil }
 
     @ViewBuilder private var exportButton: some View {
@@ -479,8 +520,13 @@ private struct ClipPlayer: View {
 
     private func showDepth() async {
         guard is3D, !isExporting, let depthFile, let played else { player.currentItem?.videoComposition = nil; return }
-        let view = try? await Depth3DView.composition(for: played, depth: depthFile, shortSide: 1080)
-        if !Task.isCancelled { player.currentItem?.videoComposition = view }
+        let view = try? await Depth3DView.composition(for: played, depth: depthFile, shortSide: 1080, down: depthTilt.radians)
+        guard !Task.isCancelled else { return }
+        player.currentItem?.videoComposition = view
+        // Refresh the paused frame immediately so switching Off / Low / High updates live.
+        if player.timeControlStatus == .paused, let item = player.currentItem {
+            await player.seek(to: item.currentTime(), toleranceBefore: .zero, toleranceAfter: .zero)
+        }
     }
 }
 

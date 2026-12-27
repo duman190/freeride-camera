@@ -136,10 +136,51 @@ final class DeviceCamera: NSObject, CameraSource, @unchecked Sendable {
 
     func flip() {
         sessionQueue.async {
+            // Reset rear-camera lens correction before switching away (`F3`).
+            if !self.state.isFront, let rear = self.videoInput?.device,
+               rear.isGeometricDistortionCorrectionSupported, (try? rear.lockForConfiguration()) != nil {
+                rear.isGeometricDistortionCorrectionEnabled = true
+                rear.unlockForConfiguration()
+            }
+            self.state.isSteep = false
             self.session.beginConfiguration()
             let ok = self.useCamera(front: !self.state.isFront)
             self.session.commitConfiguration()
             if ok { self.refreshRecordingSettings() }
+        }
+    }
+
+    func setSteep(_ enabled: Bool, stabilization: SteepStabilization) {
+        sessionQueue.async {
+            let wasSteep = self.state.isSteep
+            let prevStab = self.state.steepStabilization
+            self.state.steepStabilization = stabilization
+            guard !self.state.isFront, let device = self.videoInput?.device else {
+                self.state.isSteep = false
+                self.publish()
+                return
+            }
+            self.state.isSteep = enabled
+            let caps = self.capabilities(for: device)
+            guard let format = caps.formats[self.state.quality] else {
+                self.publish()
+                return
+            }
+            let needsReconfigure = enabled != wasSteep || (enabled && stabilization != prevStab)
+            let savedZoom = device.videoZoomFactor
+            if needsReconfigure {
+                self.session.beginConfiguration()
+                self.apply(self.state.quality, format: format, to: device)
+                self.session.commitConfiguration()
+            }
+            if enabled {
+                self.zoom(device, to: 1, animated: !wasSteep)
+            } else if needsReconfigure {
+                self.zoom(device, to: savedZoom, animated: false)
+            }
+            self.updateRotation()
+            self.refreshRecordingSettings()
+            self.publish()
         }
     }
 
@@ -149,18 +190,27 @@ final class DeviceCamera: NSObject, CameraSource, @unchecked Sendable {
             let caps = self.capabilities(for: device)
             guard let targetFormat = caps.formats[quality] else { return }
             let connection = self.videoConnection
-            let desiredStab = Self.preferredStabilization(format: targetFormat)
+            let desired = Self.captureSettings(
+                steep: self.state.isSteep,
+                stabilization: self.state.steepStabilization,
+                isFront: self.state.isFront,
+                supportsStandard: targetFormat.isVideoStabilizationModeSupported(.standard),
+                supportsCinematic: targetFormat.isVideoStabilizationModeSupported(.cinematic))
             let currentStab = connection?.preferredVideoStabilizationMode
 
             // Fast path: changing 30 <-> 60 fps on the same activeFormat avoids a 600ms session reconfiguration.
-            if device.activeFormat == targetFormat && (connection?.isVideoStabilizationSupported != true || currentStab == desiredStab) {
+            if device.activeFormat == targetFormat && (connection?.isVideoStabilizationSupported != true || currentStab == desired.stabilization) {
                 if (try? device.lockForConfiguration()) != nil {
+                    if device.isGeometricDistortionCorrectionSupported {
+                        device.isGeometricDistortionCorrectionEnabled = desired.lensCorrection
+                    }
                     let duration = CMTime(value: 1, timescale: CMTimeScale(quality.fps))
                     device.activeVideoMinFrameDuration = duration
                     device.activeVideoMaxFrameDuration = duration
                     device.unlockForConfiguration()
                 }
                 self.state.quality = quality
+                self.state.previewLongSideFOV = Double(targetFormat.videoFieldOfView)
                 self.refreshRecordingSettings()
                 self.publish()
                 return
@@ -325,8 +375,38 @@ final class DeviceCamera: NSObject, CameraSource, @unchecked Sendable {
         return best
     }
 
-    private static func preferredStabilization(format: AVCaptureDevice.Format) -> AVCaptureVideoStabilizationMode {
-        format.isVideoStabilizationModeSupported(.cinematic) ? .cinematic : .auto
+    /// Decided lens correction and stabilization settings (`F3`, `F9`).
+    struct CaptureSettings: Equatable, Sendable {
+        let lensCorrection: Bool
+        let stabilization: AVCaptureVideoStabilizationMode
+    }
+
+    /// Pure decision function so every mode/camera combination is unit-testable in Simulator (`F9`).
+    static func captureSettings(
+        steep: Bool,
+        stabilization: SteepStabilization,
+        isFront: Bool,
+        supportsStandard: Bool,
+        supportsCinematic: Bool
+    ) -> CaptureSettings {
+        let mode: AVCaptureVideoStabilizationMode
+        if steep && !isFront && stabilization == .standard {
+            mode = supportsStandard ? .standard : .auto
+        } else {
+            mode = supportsCinematic ? .cinematic : .auto
+        }
+        return CaptureSettings(lensCorrection: true, stabilization: mode)
+    }
+
+    private static func preferredStabilization(format: AVCaptureDevice.Format, steep: Bool = false,
+                                               stabilization: SteepStabilization = .standard, front: Bool = false) -> AVCaptureVideoStabilizationMode {
+        captureSettings(
+            steep: steep,
+            stabilization: stabilization,
+            isFront: front,
+            supportsStandard: format.isVideoStabilizationModeSupported(.standard),
+            supportsCinematic: format.isVideoStabilizationModeSupported(.cinematic)
+        ).stabilization
     }
 
     /// Of the output that records at the current quality.
@@ -348,15 +428,18 @@ final class DeviceCamera: NSObject, CameraSource, @unchecked Sendable {
         defer { device.unlockForConfiguration() }
         Self.set(format, fps: quality.fps, on: device)
         state.quality = quality
+        state.previewLongSideFOV = Double(format.videoFieldOfView)
         attachOutputs(for: quality)
         if let connection = videoConnection {
-            Self.prepare(connection, of: quality.isHD ? nil : movieOutput, format: format, front: state.isFront)
+            Self.prepare(connection, of: quality.isHD ? nil : movieOutput, format: format, front: state.isFront,
+                         steep: state.isFront ? false : state.isSteep, stabilization: state.steepStabilization)
         }
     }
 
-    /// `device` has to be locked.
+    /// `device` has to be locked. Always explicitly configures lens correction (`F3`).
     static func set(_ format: AVCaptureDevice.Format, fps: Int, on device: AVCaptureDevice) {
         if device.activeFormat != format { device.activeFormat = format }
+        if device.isGeometricDistortionCorrectionSupported { device.isGeometricDistortionCorrectionEnabled = true }
         if isHDR(format) {
             device.activeColorSpace = .HLG_BT2020
         } else if format.supportedColorSpaces.contains(.sRGB) {
@@ -369,13 +452,15 @@ final class DeviceCamera: NSObject, CameraSource, @unchecked Sendable {
     }
 
     /// `recorder` is the movie output that `connection` feeds, if it does.
-    static func prepare(_ connection: AVCaptureConnection, of recorder: AVCaptureMovieFileOutput?, format: AVCaptureDevice.Format, front: Bool) {
+    static func prepare(_ connection: AVCaptureConnection, of recorder: AVCaptureMovieFileOutput?, format: AVCaptureDevice.Format, front: Bool,
+                        steep: Bool = false, stabilization: SteepStabilization = .standard) {
         if let recorder, recorder.availableVideoCodecTypes.contains(.hevc) {
             // Everything else is left to the system, as in the Camera app.
             recorder.setOutputSettings([AVVideoCodecKey: AVVideoCodecType.hevc], for: connection)
         }
         if connection.isVideoStabilizationSupported {
-            connection.preferredVideoStabilizationMode = preferredStabilization(format: format)
+            connection.preferredVideoStabilizationMode = preferredStabilization(
+                format: format, steep: steep, stabilization: stabilization, front: front)
         }
         if connection.isVideoMirroringSupported {
             connection.automaticallyAdjustsVideoMirroring = false
