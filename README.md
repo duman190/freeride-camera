@@ -61,8 +61,18 @@ Test results are in [docs/test-results](docs/test-results/README.md).
 
 The simulator has no camera, so it films a still picture. See `SimulatedCamera.swift` for its launch options.
 
-## Data
+## License
 
-Depth: [Video Depth Anything Small](https://github.com/DepthAnything/Video-Depth-Anything) (Apache 2.0), converted to Core ML.
+The code, the logo and everything else not listed here is under the [MIT License](LICENSE). These parts come from others and keep their own licenses:
 
-Map data © [OpenStreetMap](https://www.openstreetmap.org/copyright) contributors, ODbL. Heights: U.S. Geological Survey 3D Elevation Program, and for Canada [Terrain Tiles](https://registry.opendata.aws/terrain-tiles/) with data from Natural Resources Canada (Open Government Licence – Canada). Weather by [Open-Meteo](https://open-meteo.com) (CC BY 4.0, free for non-commercial use); it receives the resort's coordinates, or yours rounded to about 1 km when you are not at a known resort.
+| Part | From | License |
+| --- | --- | --- |
+| `FreerideCamera/Depth/VideoDepth.mlpackage` | [Video Depth Anything Small](https://github.com/DepthAnything/Video-Depth-Anything), converted to Core ML | [Apache 2.0](FreerideCamera/Depth/VideoDepth-LICENSE.txt) |
+| `FreerideCamera/Resources/resorts.json` | © [OpenStreetMap](https://www.openstreetmap.org/copyright) contributors, reduced to resorts, runs and lifts | [ODbL 1.0](https://opendatacommons.org/licenses/odbl/1-0/), also for changed copies |
+| `FreerideCamera/Resources/Terrain/`, U.S. resorts | 3DEP data courtesy of the U.S. Geological Survey | Public domain |
+| `FreerideCamera/Resources/Terrain/`, Canadian resorts | [Terrain Tiles](https://registry.opendata.aws/terrain-tiles/) with data from Natural Resources Canada. Contains information licensed under the Open Government Licence – Canada. | [Open Government Licence – Canada](https://open.canada.ca/en/open-government-licence-canada) |
+| Weather, loaded by the app | [Open-Meteo](https://open-meteo.com) | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/), free for non-commercial use |
+
+When you publish a video that shows the trail map, credit "© OpenStreetMap contributors", for example in the caption.
+
+Open-Meteo receives the resort's coordinates, or yours rounded to about 1 km when you are not at a known resort.
