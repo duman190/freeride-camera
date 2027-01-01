@@ -360,6 +360,62 @@ final class SteepModeTests: XCTestCase {
         }
     }
 
+    func testDepthNormalizationIgnoresBriefCloseUpGloveWipe() throws {
+        // Simulate 100 sampled frames: 98 normal downhill frames (0.0..1.0) + 2 frames where a glove blocks the lens (8.0).
+        let lows = Array(repeating: Float(0.05), count: 98) + [Float(2.0), Float(2.5)]
+        let highs = Array(repeating: Float(1.0), count: 98) + [Float(8.0), Float(9.0)]
+        let bounds = try XCTUnwrap(DepthMaker.normalizationBounds(frameLows: lows, frameHighs: highs))
+        XCTAssertEqual(bounds.low, 0.05, accuracy: 1e-4)
+        XCTAssertEqual(bounds.high, 1.0, accuracy: 1e-4, "brief glove wipe must not crush downhill depth scale")
+    }
+
+    func testBilateralReliefAvoidsBrightAndDarkHaloAroundForegroundTree() throws {
+        guard let painter = Depth3DView.Painter() else {
+            throw XCTSkip("Metal unavailable in this environment")
+        }
+        let w = 540, h = 960
+        let size = CGSize(width: w, height: h)
+        let depthURL = FileManager.default.temporaryDirectory.appending(path: "halo-free-tree-depth.bin")
+        defer { try? FileManager.default.removeItem(at: depthURL) }
+        let dw = 54, dh = 96
+        // Background snow at depth 110; dark foreground tree rectangle in center at depth 220 (step jump = 110/255 = 0.43).
+        try DepthFile.write(to: depthURL, width: dw, height: dh, count: 1) { _ in
+            var pts = [UInt8](repeating: 110, count: dw * dh)
+            for y in 36..<60 {
+                for x in 18..<36 { pts[y * dw + x] = 220 }
+            }
+            return pts
+        }
+        let depth = try DepthFile(depthURL)
+
+        let src = try makeBlankNV12(width: w, height: h)
+        CVPixelBufferLockBaseAddress(src, [])
+        let yBase = CVPixelBufferGetBaseAddressOfPlane(src, 0)!.assumingMemoryBound(to: UInt8.self)
+        let yStride = CVPixelBufferGetBytesPerRowOfPlane(src, 0)
+        for y in 0..<h {
+            memset(yBase + y * yStride, 140, w)  // flat mid-shaded snow
+            if y >= 360 && y < 600 {
+                memset(yBase + y * yStride + 180, 28, 180)  // dark pine tree
+            }
+        }
+        memset(CVPixelBufferGetBaseAddressOfPlane(src, 1)!, 128,
+               CVPixelBufferGetBytesPerRowOfPlane(src, 1) * CVPixelBufferGetHeightOfPlane(src, 1))
+        CVPixelBufferUnlockBaseAddress(src, [])
+
+        let out = try makeBlankNV12(width: w, height: h)
+        let inst = Depth3DView.Instruction(
+            track: 1, depth: depth, start: 0, placement: HUDPlacement(size: size), storedSize: size,
+            samples: 1, size: size, place: .zero, down: 0)
+        let cmd = try painter.draw(src, into: out, at: 0, inst)
+        cmd.commit(); cmd.waitUntilCompleted()
+
+        // Probe snow 30..80 px outside the right edge of the tree (where the old Gaussian tail produced a strong dark moat / bright halo).
+        for dx in stride(from: 40, through: 90, by: 10) {
+            let luma = Int(readLuma(out, x: 360 + dx, y: 480))
+            XCTAssertEqual(luma, 140, accuracy: 4, "snow \(dx)px outside foreground tree should not have a relief halo")
+        }
+    }
+
     private func makeBlankNV12(width: Int, height: Int) throws -> CVPixelBuffer {
         var pb: CVPixelBuffer?
         CVPixelBufferCreate(nil, width, height, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,

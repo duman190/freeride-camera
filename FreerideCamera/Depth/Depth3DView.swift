@@ -1,6 +1,5 @@
 @preconcurrency import AVFoundation
 import Metal
-import MetalPerformanceShaders
 import os
 
 /// Draws a video deeper than it was filmed, from how near everything in it is.
@@ -192,7 +191,7 @@ enum Depth3DView {
             var closer: Float
             var cosDown: Float
             var sinDown: Float
-            var pad0: Float = 0
+            var isHDR: Int32
             var normSize: SIMD2<Float>
             var invNormSize: SIMD2<Float>
             var outSize: SIMD2<Float>
@@ -208,6 +207,14 @@ enum Depth3DView {
             var ring5: SIMD2<Float>
             var ring6: SIMD2<Float>
             var ring7: SIMD2<Float>
+            var uvRing0: SIMD2<Float>
+            var uvRing1: SIMD2<Float>
+            var uvRing2: SIMD2<Float>
+            var uvRing3: SIMD2<Float>
+            var uvRing4: SIMD2<Float>
+            var uvRing5: SIMD2<Float>
+            var uvRing6: SIMD2<Float>
+            var uvRing7: SIMD2<Float>
             /// In points of the chroma plane (luma = 2x).
             var placeChroma: SIMD2<UInt32>
             var sizeChroma: SIMD2<UInt32>
@@ -225,24 +232,19 @@ enum Depth3DView {
             let sharp: MTLTexture
             let grown: MTLTexture
             let quarter: MTLTexture
-            let around: MTLTexture
-            let here: MTLTexture
             let relief: MTLTexture
             let tiles: MTLTexture
             let highest: MTLTexture
 
             init(depthWidth: Int, depthHeight: Int, small: MTLTexture, edgesTmp: MTLTexture, sharp: MTLTexture, grown: MTLTexture,
-                 quarter: MTLTexture, around: MTLTexture, here: MTLTexture, relief: MTLTexture, tiles: MTLTexture, highest: MTLTexture) {
+                 quarter: MTLTexture, relief: MTLTexture, tiles: MTLTexture, highest: MTLTexture) {
                 (self.depthWidth, self.depthHeight) = (depthWidth, depthHeight)
                 (self.small, self.edgesTmp, self.sharp, self.grown) = (small, edgesTmp, sharp, grown)
-                (self.quarter, self.around, self.here) = (quarter, around, here)
-                (self.relief, self.tiles, self.highest) = (relief, tiles, highest)
+                (self.quarter, self.relief, self.tiles, self.highest) = (quarter, relief, tiles, highest)
             }
         }
 
         private let metal: Metal
-        private let blurWide: MPSImageGaussianBlur
-        private let blurTight: MPSImageGaussianBlur
         private var cache: CVMetalTextureCache
         private var depthSlots: [DepthTextures] = []
         private var near: (index: Int, slot: DepthTextures)?
@@ -254,10 +256,6 @@ enum Depth3DView {
             guard let cache else { return nil }
             self.metal = metal
             self.cache = cache
-            blurWide = MPSImageGaussianBlur(device: metal.device, sigma: 7)
-            blurWide.edgeMode = .clamp
-            blurTight = MPSImageGaussianBlur(device: metal.device, sigma: 1.2)
-            blurTight.edgeMode = .clamp
         }
 
         func makeCommandBuffer() -> MTLCommandBuffer? {
@@ -300,8 +298,6 @@ enum Depth3DView {
                 sharp: try makeTex(.r16Float, sw, sh),
                 grown: try makeTex(.r16Float, sw, sh),
                 quarter: try makeTex(.r16Float, qw, qh),
-                around: try makeTex(.r16Float, qw, qh),
-                here: try makeTex(.r16Float, qw, qh),
                 relief: try makeTex(.rg16Float, qw, qh),
                 tiles: try makeTex(.r16Float, tw, th),
                 highest: try makeTex(.r16Float, tw, th)
@@ -356,9 +352,7 @@ enum Depth3DView {
                 run(metal.edgesV, [slot.edgesTmp, slot.small, slot.sharp], width: sw, height: sh, commands)
                 run(metal.grow, [slot.sharp, slot.grown], width: sw, height: sh, commands)
                 run(metal.shrink, [slot.small, slot.quarter], width: qw, height: qh, commands)
-                blurWide.encode(commandBuffer: commands, sourceTexture: slot.quarter, destinationTexture: slot.around)
-                blurTight.encode(commandBuffer: commands, sourceTexture: slot.quarter, destinationTexture: slot.here)
-                run(metal.relief, [slot.here, slot.around, slot.relief], width: qw, height: qh, commands)
+                run(metal.relief, [slot.quarter, slot.relief], width: qw, height: qh, commands)
                 // No line of sight reaches further than one of these covers, so what is higher needs no looking at.
                 run(metal.tiles, [slot.grown, slot.tiles], width: tw, height: th, commands)
                 run(metal.highest, [slot.tiles, slot.highest], width: tw, height: th, commands)
@@ -369,17 +363,22 @@ enum Depth3DView {
             let outW = Float(instruction.size.width), outH = Float(instruction.size.height)
             let maxSide = max(outW, outH)
             let normSize = SIMD2<Float>(outW / maxSide, outH / maxSide)
+            let invNormSize = SIMD2<Float>(1 / normSize.x, 1 / normSize.y)
             let down = instruction.down
             let focal: Float = 0.42
             let closer = normSize.y * 0.5 / tan(atan(normSize.y * 0.5 / focal) - down)
             let toX = SIMD2<Float>(Float(place.a), Float(place.b))
             let toY = SIMD2<Float>(Float(place.c), Float(place.d))
             let toOrigin = SIMD2<Float>(Float(place.tx), Float(place.ty))
-            func ringOffset(_ i: Int) -> SIMD2<Float> {
+            // Circular aspect-corrected ring (~21 px at 4K, ~10.5 px at 1080p) in both portrait and landscape.
+            func ringOffset(_ i: Int) -> (stored: SIMD2<Float>, uv: SIMD2<Float>) {
                 let a = Float(i) * 0.78539816
-                let du = cos(a) * 0.02, dv = sin(a) * 0.5625 * 0.02
-                return toX * du + toY * dv
+                let r: Float = 0.0055
+                let du = cos(a) * r * invNormSize.x, dv = sin(a) * r * invNormSize.y
+                return (toX * du + toY * dv, SIMD2<Float>(du, dv))
             }
+            let r0 = ringOffset(0), r1 = ringOffset(1), r2 = ringOffset(2), r3 = ringOffset(3)
+            let r4 = ringOffset(4), r5 = ringOffset(5), r6 = ringOffset(6), r7 = ringOffset(7)
             let chromaW = UInt32(instruction.size.width / 2), chromaH = UInt32(instruction.size.height / 2)
             var uniforms = Uniforms(
                 move: [0.022 * more * sin(sway), 0.010 * more * sin(sway * 0.5), 0.05 + 0.02 * sin(sway * 0.5)],
@@ -392,15 +391,18 @@ enum Depth3DView {
                 closer: closer,
                 cosDown: cos(down),
                 sinDown: sin(down),
+                isHDR: is10Bit ? 1 : 0,
                 normSize: normSize,
-                invNormSize: SIMD2<Float>(1 / normSize.x, 1 / normSize.y),
+                invNormSize: invNormSize,
                 outSize: SIMD2<Float>(outW, outH),
                 invOutSize: SIMD2<Float>(1 / outW, 1 / outH),
                 toStoredX: toX,
                 toStoredY: toY,
                 toStoredOrigin: toOrigin,
-                ring0: ringOffset(0), ring1: ringOffset(1), ring2: ringOffset(2), ring3: ringOffset(3),
-                ring4: ringOffset(4), ring5: ringOffset(5), ring6: ringOffset(6), ring7: ringOffset(7),
+                ring0: r0.stored, ring1: r1.stored, ring2: r2.stored, ring3: r3.stored,
+                ring4: r4.stored, ring5: r5.stored, ring6: r6.stored, ring7: r7.stored,
+                uvRing0: r0.uv, uvRing1: r1.uv, uvRing2: r2.uv, uvRing3: r3.uv,
+                uvRing4: r4.uv, uvRing5: r5.uv, uvRing6: r6.uv, uvRing7: r7.uv,
                 placeChroma: .zero,
                 sizeChroma: SIMD2<UInt32>(chromaW, chromaH),
                 plainNative: instruction.isNativeScale ? 1 : 0
@@ -446,7 +448,7 @@ enum Depth3DView {
             float closer;
             float cosDown;
             float sinDown;
-            float pad0;
+            int isHDR;
             float2 normSize;
             float2 invNormSize;
             float2 outSize;
@@ -455,6 +457,7 @@ enum Depth3DView {
             float2 toStoredY;
             float2 toStoredOrigin;
             float2 ring[8];
+            float2 uvRing[8];
             uint2 placeChroma;
             uint2 sizeChroma;
             int plainNative;
@@ -514,14 +517,54 @@ enum Depth3DView {
             out.write(half4(depth.sample(smooth, (float2(id) + 0.5f) / float2(w, h)).r, 0.0h, 0.0h, 0.0h), id);
         }
 
-        // How far a place stands out from what surrounds it (Luft, Colditz, Deussen: unsharp masking the depth buffer).
-        // Counts for ridges and rolls. A tree against the sky stands out by itself, and would only get a halo.
-        kernel void relief(texture2d<half, access::read> here [[texture(0)]], texture2d<half, access::read> around [[texture(1)]],
-                           texture2d<half, access::write> out [[texture(2)]], uint2 id [[thread_position_in_grid]]) {
-            if (id.x >= out.get_width() || id.y >= out.get_height()) return;
-            float beside = float(around.read(id).r), stands = float(here.read(id).r) - beside;
-            float shade = stands * exp(-stands * stands / 0.003f) * (stands > 0.0f ? 0.4f : 1.0f) * (1.0f - smoothstep(0.5f, 0.8f, beside));
-            out.write(half4(half(shade), half(exp(-stands * stands / 0.0002f)), 0.0h, 0.0h), id);
+        // Edge-stopping bilateral depth relief on quarter-res depth: sculpts continuous snow rolls and ridges
+        // while rejecting depth jumps (trees, rocks, skiers) so foreground silhouettes never bleed halos onto background snow.
+        kernel void relief(texture2d<half, access::read> quarter [[texture(0)]],
+                           texture2d<half, access::write> out [[texture(1)]], uint2 id [[thread_position_in_grid]]) {
+            int2 dims = int2(out.get_width(), out.get_height());
+            if (int(id.x) >= dims.x || int(id.y) >= dims.y) return;
+            int2 last = dims - 1;
+            float center = float(quarter.read(id).r);
+
+            // Tight bilateral smooth (sigma_s = 1.2, sigma_r = 0.022)
+            float hSum = 0.0f, hW = 0.0f;
+            for (int dy = -2; dy <= 2; dy++) {
+                int cy = clamp(int(id.y) + dy, 0, last.y);
+                for (int dx = -2; dx <= 2; dx++) {
+                    float d = float(quarter.read(uint2(clamp(int(id.x) + dx, 0, last.x), cy)).r);
+                    float dd = d - center;
+                    float w = exp(-float(dx * dx + dy * dy) / 2.88f - (dd * dd) / 0.00097f);
+                    hSum += d * w;
+                    hW += w;
+                }
+            }
+            float here = hSum / max(hW, 1e-5f);
+
+            // Broad bilateral surface (stride 2, radius 12 -> sigma_s = 6.5, sigma_r = 0.024)
+            float aSum = 0.0f, aW = 0.0f, totalSpatial = 0.0f, edgeEnergy = 0.0f;
+            for (int dy = -12; dy <= 12; dy += 2) {
+                int cy = clamp(int(id.y) + dy, 0, last.y);
+                for (int dx = -12; dx <= 12; dx += 2) {
+                    float r2 = float(dx * dx + dy * dy);
+                    if (r2 > 144.0f) continue;
+                    float ws = exp(-r2 / 84.5f);
+                    float d = float(quarter.read(uint2(clamp(int(id.x) + dx, 0, last.x), cy)).r);
+                    float dd = d - center;
+                    float wr = exp(-(dd * dd) / 0.00115f);
+                    float w = ws * wr;
+                    aSum += d * w;
+                    aW += w;
+                    totalSpatial += ws;
+                    if (r2 <= 25.0f && abs(dd) > 0.05f) edgeEnergy = max(edgeEnergy, ws);
+                }
+            }
+            float beside = aSum / max(aW, 1e-5f);
+            float support = smoothstep(0.18f, 0.45f, aW / max(totalSpatial, 1e-5f));
+            float stands = (here - beside) * support;
+            float shade = stands * exp(-stands * stands / 0.003f) * (stands > 0.0f ? 0.35f : 1.0f)
+                        * (1.0f - smoothstep(0.5f, 0.8f, beside)) * (1.0f - 0.65f * edgeEnergy);
+            // Channel g drops on silhouettes so adaptive edge supersampling stays sharp around trees and rocks.
+            out.write(half4(half(shade), half(support * (1.0f - edgeEnergy)), 0.0h, 0.0h), id);
         }
 
         // The nearest thing in each square of 20 points, with the points beside it that blend in.
@@ -634,7 +677,6 @@ enum Depth3DView {
 
             float2 quadUV[4];
             float2 quadStored[4];
-            half quadHaze = 0.0h;
             half quadSpeed = 0.0h;
 
             for (int dy = 0; dy < 2; dy++) {
@@ -685,20 +727,30 @@ enum Depth3DView {
                     }
 
                     if (u.strength > 0.0f) {
-                        half far = 1.0h - smoothstep(0.02h, 0.3h, near);
-                        half haze = far * smoothstep(0.004h, 0.02h, near) * around.y * half(u.strength);
-                        quadHaze += haze;
-                        if (far < 1.0h) {
-                            half mean = 0.0h;
+                        // Highlight rolloff protects bright snow/sky (especially HLG HDR) from glare while keeping full shadow relief.
+                        half hlGuard = 1.0h - smoothstep(0.50h, 0.78h, luma);
+                        half nearMask = smoothstep(0.02h, 0.25h, near);
+                        if (nearMask > 0.0h) {
+                            float wSum = 0.0f, lSum = 0.0f;
                             for (int k = 0; k < 8; k++) {
-                                mean += srcY.sample(smooth, stored + u.ring[k]).r;
+                                float ny = float(srcY.sample(smooth, stored + u.ring[k]).r);
+                                float nd = float(depth.sample(smooth, uv + u.uvRing[k]).r);
+                                float dl = ny - float(luma);
+                                float dd = nd - float(near);
+                                float w = exp(-(dl * dl) / 0.0025f - (dd * dd) / 0.0009f);
+                                lSum += ny * w;
+                                wSum += w;
                             }
-                            half tex = luma - mean * 0.125h;
-                            luma += tex * half(exp(-float(tex * tex) / 0.006f)) * 0.6h * (1.0h - far) * half(u.texture);
+                            if (wSum > 0.5f) {
+                                half tex = luma - half(lSum / wSum);
+                                half td = tex * half(exp(-float(tex * tex) / 0.006f)) * 0.70h * nearMask * half(u.texture);
+                                luma += td > 0.0h ? td * hlGuard : td;
+                            }
                         }
-                        luma = mix(luma, 0.72h, 0.10h * haze);
-                        luma = 0.0627h + (luma - 0.0627h) * (1.0h + 3.4h * half(u.strength) * around.x * smoothstep(0.01h, 0.04h, near));
-                        luma = clamp(luma, 0.0627h, 0.9216h);
+                        half relAmt = 3.4h * half(u.strength) * around.x * smoothstep(0.01h, 0.04h, near);
+                        if (relAmt > 0.0h) relAmt *= hlGuard;
+                        luma = 0.0627h + (luma - 0.0627h) * (1.0h + relAmt);
+                        luma = clamp(luma, 0.0625h, u.isHDR != 0 ? 0.9180h : 0.9216h);
                     }
 
                     dstY.write(half4(luma, 0.0h, 0.0h, 1.0h), dstBaseLuma + uint2(dx, dy));
@@ -741,10 +793,6 @@ enum Depth3DView {
                     }
                     cbcr /= all;
                 }
-            }
-            if (u.strength > 0.0f) {
-                half avgHaze = quadHaze * 0.25h;
-                cbcr = 0.502h + (cbcr - 0.502h) * (1.0h - 0.15h * avgHaze);
             }
             dstUV.write(half4(cbcr, 0.0h, 1.0h), gid + u.placeChroma);
         }

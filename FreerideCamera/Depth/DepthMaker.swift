@@ -124,6 +124,18 @@ enum DepthMaker {
         return try MLModel(contentsOf: url, configuration: configuration)
     }
 
+    /// Robust clip-wide depth bounds from per-frame `p2` and `p98` samples so a brief glove or board wipe
+    /// near the lens never crushes the entire run's 3D depth range.
+    static func normalizationBounds(frameLows: [Float], frameHighs: [Float]) -> (low: Float, high: Float)? {
+        guard !frameLows.isEmpty, !frameHighs.isEmpty else { return nil }
+        let lows = frameLows.sorted()
+        let highs = frameHighs.sorted()
+        let low = lows[min(lows.count / 10, lows.count - 1)]
+        let high = highs[min(highs.count * 90 / 100, highs.count - 1)]
+        guard low.isFinite, high.isFinite else { return nil }
+        return (low, high)
+    }
+
     /// One video. The next pictures are read while the GPU works on the ones before.
     private final class Job {
         let reader: AVAssetReader, output: AVAssetReaderOutput
@@ -137,7 +149,8 @@ enum DepthMaker {
         private let raw: URL
         private var rawFile: FileHandle?
         private var count = 0
-        private var sample: [Float16] = []
+        private var frameLows: [Float] = []
+        private var frameHighs: [Float] = []
         private var last: [Float]?
 
         init(reader: AVAssetReader, output: AVAssetReaderOutput, width: Int, height: Int, url: URL, expected: Double,
@@ -196,13 +209,19 @@ enum DepthMaker {
             }
             if count % 6 == 0 {
                 let sampleCount = (n + 12) / 13
-                sample.reserveCapacity(sample.count + sampleCount)
+                var frameSample: [Float] = []
+                frameSample.reserveCapacity(sampleCount)
                 small.withUnsafeBufferPointer { buf in
                     var i = 0
                     while i < n {
-                        sample.append(buf[i])
+                        frameSample.append(Float(buf[i]))
                         i += 13
                     }
+                }
+                if !frameSample.isEmpty {
+                    frameSample.sort()
+                    frameLows.append(frameSample[frameSample.count * 2 / 100])
+                    frameHighs.append(frameSample[min(frameSample.count * 98 / 100, frameSample.count - 1)])
                 }
             }
             try small.withUnsafeBytes { try rawFile?.write(contentsOf: $0) }
@@ -215,10 +234,10 @@ enum DepthMaker {
             if let last { try store(last) }
             try rawFile?.close()
             rawFile = nil
-            guard count > 0, !sample.isEmpty else { throw Failure.noVideo }
-            sample.sort()
-            let low = Float(sample[sample.count / 100]), high = Float(sample[min(sample.count * 997 / 1000, sample.count - 1)])
-            guard low.isFinite, high.isFinite else { throw Failure.model }
+            guard count > 0, let bounds = DepthMaker.normalizationBounds(frameLows: frameLows, frameHighs: frameHighs) else {
+                throw Failure.noVideo
+            }
+            let (low, high) = bounds
             var scale = 255 / max(high - low, 1e-6)
             var offset = -low * scale + 0.5  // +0.5 for fast truncation rounding via vDSP_vfixu8
             var minVal: Float = 0, maxVal: Float = 255
